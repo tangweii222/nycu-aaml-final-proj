@@ -1,6 +1,6 @@
-# BERT-Medium NPU — 設計與進度（2026-12-20，Day 1 / 尚未上板）
+# BERT-Medium NPU — 設計與進度（2026-12-20，Day 1，已上板）
 
-> 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report。**尚未在 FPGA 上跑過。**
+> 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
 
 ## 1. 今日成果一覽
 
@@ -13,7 +13,7 @@
 | `NPU.v` GEMM engine RTL | ✅ | RTL sim：490 個隨機案例 + 5 種 BERT shape（×4 seeds）全部 PASS，0 個 AXI 協定錯誤 |
 | RISC-V firmware 編譯 | ✅ | `make sw_build` 通過 |
 | Vivado timing / 資源（65 MHz） | ✅ | WNS +0.360 ns、WHS +0.012 ns，見 §5 |
-| 上板 | ❌ | 明天（需要 FPGA） |
+| 上板（65 MHz） | ✅ | **5/5 PASS**，連跑 3 次結果一致；每筆約 3.52 B cycles（54.2 s），見 §6 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -84,23 +84,40 @@ C[m][n]   = clamp(MultiplyByQuantizedMultiplier(acc, mult, shift) + out_off, act
   * 全 SoC：LUT 48,602 / 63,400（76.7%），BRAM 91 / 135（67.4%）。
   * ⚠️ LUT 剩約 23%。若要把 TN 加大到 16，要讓乘法器改用 DSP（目前 240 個只用了 7 個），例如加上 `(* use_dsp = "yes" *)`，或把兩個 int8 乘法 pack 進同一個 DSP。
 
-## 6. 明天上板 checklist
+## 6. 上板結果（board，65 MHz）
 
-1. `make prog && make run` → 選 `t`，先看 **test 0** 是否 PASS。
-2. 若結果錯：
-   * 先用 `USE_SOFTWARE_CFU=1` 確認 SW 路徑沒問題。
-   * 再懷疑 coherence 或 pipeline race，可以在 RUN 前多加 barrier 測試。
-3. 量 cycles：記錄 total，以及各 op 的分布。目前 template 沒有 per-op 的 perf print，需要加一個 profiler（建議用 `MicroProfilerInterface` + `mcycle`）。
-4. 5 筆全 PASS 後 **commit + push 到 `main`**。這是第一個可以交件的版本。
+* **正確性**：5/5 PASS。正式 build 連跑 2 次，5 筆總 cycles 分別是 17,599,238,459 和 17,599,222,240，只差 0.0001%。另外用 `-falign-functions=64` 把整個 `.text` 大幅移位再跑，也是 5/5 PASS，所以主路徑對 code layout 不敏感。
+* **總時間**：5 筆總共 17.60 B cycles，也就是 270.8 s。原本純 SW 每筆約 52.6 B cycles，現在每筆約 3.52 B，大約快了 15 倍。
+* **每個 op 的 cycle 分布**（`-DNPU_OP_PROFILE=1`，5 筆合計 17.64 B cycles）：
+
+| Op | calls | cycles | 占比 |
+|---|---:|---:|---:|
+| SOFTMAX | 40 | 4.83 B | **27.3%** |
+| ADD | 335 | 4.30 B | **24.3%** |
+| MUL | 300 | 2.89 B | **16.3%** |
+| MEAN | 170 | 1.98 B | 11.2% |
+| SUB | 90 | 1.47 B | 8.3% |
+| SQUARED_DIFFERENCE | 85 | 1.45 B | 8.2% |
+| BATCH_MATMUL（NPU） | 80 | 0.30 B | 1.6% |
+| FULLY_CONNECTED（NPU） | 250 | 0.19 B | 1.0% |
+| TRANSPOSE | 160 | 0.16 B | 0.8% |
+| 其他（RESHAPE、RSQRT、GATHER…） | — | < 0.1 B | < 0.5% |
+
+* **結論**：NPU 那一段（FC + BMM）只剩 2.6%。**97% 的時間都花在 CPU 上的 elementwise op**。
+  * LayerNorm 在模型裡被拆成 MEAN → SQUARED_DIFFERENCE → MEAN → ADD(eps) → RSQRT → MUL → MUL → SUB → ADD。全部是 `[1x125x512]` 的 int8 broadcast 運算（`host_sim/build/bert_host --ops`）。
+  * Softmax 每次呼叫約 120 M cycles，處理 8×125×125 個元素，平均每個元素約 960 cycles。
+  * 實測 FC 每筆約 37.6 M cycles，跟 RTL sim 的估計（約 29 M）接近，所以真實 DDR 延遲沒有造成明顯影響。
+* ⚠️ **踩雷**：`runtime/linker.ld` 沒有 `KEEP(.init_array)`，所以有 vtable 的 C++ 全域物件**不會被建構**（vptr = 0，第一次 virtual call 就跳到位址 0，程式卡死）。profiler 因此改成 stack 物件（`Platform/sw/project/op_profiler.h`）。**以後所有 global 物件都只能用 POD。**
 
 ## 7. 下一步優化（供分工討論）
 
 | 方向 | 預期效益 | 難度 | 依據 |
 |---|---|---|---|
-| Softmax / LayerNorm / ADD / MUL 的 SW 優化（LUT、去掉 64-bit 乘法、迴圈展開） | 可能是加速後最大瓶頸，待量測 | 中 | Lec 7 量化、Lab 4 elementwise |
-| 動態跳過：最後一層只算 `[CLS]` row | 最後一層 FFN / ADD / LN 省約 99% | 低 | 助教 12/03 核准 #3 |
-| BMM 去掉 SW 補齊複製（HW 支援非對齊 row、byte-strobe 寫回） | 估約 10 M cycles | 中 | — |
-| A 載入與上一個 GEMM 重疊、加大 TN（16） | NPU 部分 ×1.5～2 | 中高 | Lec 6 |
+| **Softmax**：exp 改查 LUT（int8 輸入，`x - max` 只有 256 種值，表可以在 Prepare 建好，Prepare 不算進計時） | 27% 的大頭，有機會快好幾倍 | 中 | Lec 7 量化 |
+| **LayerNorm 鏈 / ADD / MUL / SUB / MEAN / SQDIFF**：去掉 6D broadcast slow path，改寫 `[125x512]` 專用的快速路徑，或直接融合成一個 LayerNorm kernel（需 bit-exact） | 合計約 68% | 中 | Lab 4 elementwise、助教允許 kernel fusion |
+| 動態跳過：最後一層只算 `[CLS]` row（含 attention 的 query row 0） | 最後一層的 elementwise 和 softmax 幾乎全省，約占總時間的 1/8 | 低 | 助教核准 #3、#4 |
+| BMM 去掉 SW 補齊複製（HW 支援非對齊 row、byte-strobe 寫回） | 實測 BMM 占 1.6%，收益小 | 中 | — |
+| A 載入與上一個 GEMM 重疊、加大 TN（16） | NPU 只占 2.6%，**暫不值得做** | 中高 | Lec 6 |
 | 時脈往上試（70 / 75 MHz） | 全部線性變快 | 低（看 slack） | 規格允許 5 MHz 為單位 |
 
 ## 8. 修改的檔案（README 要給助教看）

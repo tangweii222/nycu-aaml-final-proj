@@ -57,10 +57,10 @@ void tflm_run_inference(void) {
   tflm_register_project_ops(&resolver);
 
 #if NPU_OP_PROFILE
-  op_profiler_reset();
+  OpProfiler op_prof;
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena), nullptr,
-                                       op_profiler_get());
+                                       &op_prof);
 #else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
@@ -111,7 +111,7 @@ void tflm_run_inference(void) {
 
   print_profile_summary();
 #if NPU_OP_PROFILE
-  op_profiler_print();
+  op_prof.Print();
 #endif
   if (sample_count > 1) {
     printf("\nTotal for %u samples:\n", (unsigned)sample_count);
