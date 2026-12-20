@@ -114,7 +114,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteInt8: {
       switch (filter->type) {
         case kTfLiteInt8: {
-          tflite::reference_integer_ops::FullyConnected(
+          // [Final Project] route int8 FC to the NPU path in
+          // kernels/internal/reference/fully_connected.h
+          tflite::reference_ops::FullyConnectedInt8Npu(
               FullyConnectedParamsQuantized(data),
               tflite::micro::GetTensorShape(input),
               tflite::micro::GetTensorData<int8_t>(input),

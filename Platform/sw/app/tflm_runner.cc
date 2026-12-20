@@ -10,6 +10,9 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#if NPU_OP_PROFILE
+#include "op_profiler.h"
+#endif
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -53,8 +56,15 @@ void tflm_run_inference(void) {
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
 
+#if NPU_OP_PROFILE
+  op_profiler_reset();
+  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
+                                       sizeof(tensor_arena), nullptr,
+                                       op_profiler_get());
+#else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
+#endif
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
     return;
@@ -100,6 +110,9 @@ void tflm_run_inference(void) {
   }
 
   print_profile_summary();
+#if NPU_OP_PROFILE
+  op_profiler_print();
+#endif
   if (sample_count > 1) {
     printf("\nTotal for %u samples:\n", (unsigned)sample_count);
     print_duration(total_cycles);
