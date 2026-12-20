@@ -21,6 +21,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "fast_ops.h"  // AAML: fast int8 element-wise kernels
 #include "tensorflow/lite/micro/kernels/mul.h"
 #include "tensorflow/lite/micro/memory_helpers.h"
 
@@ -113,7 +114,16 @@ TfLiteStatus EvalMulQuantizedReference(TfLiteContext* context, TfLiteNode* node,
       tflite::micro::GetTensorShape(input2), &op_params);
 
   if (input1->type == kTfLiteInt8) {
-    if (need_broadcast) {
+    if (output->type == kTfLiteInt8 &&
+        fast_ops::MulInt8(
+            op_params, tflite::micro::GetTensorShape(input1),
+            tflite::micro::GetTensorData<int8_t>(input1),
+            tflite::micro::GetTensorShape(input2),
+            tflite::micro::GetTensorData<int8_t>(input2),
+            tflite::micro::GetTensorShape(output),
+            tflite::micro::GetTensorData<int8_t>(output))) {
+      // AAML: fast path handled it (bit-exact with the reference below).
+    } else if (need_broadcast) {
       reference_integer_ops::BroadcastMul4DSlow(
           op_params, tflite::micro::GetTensorShape(input1),
           tflite::micro::GetTensorData<int8_t>(input1),

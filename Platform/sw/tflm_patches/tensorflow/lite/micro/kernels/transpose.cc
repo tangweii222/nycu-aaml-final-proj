@@ -19,6 +19,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "fast_ops.h"  // AAML: fast int8 transpose
 #include "tensorflow/lite/micro/micro_log.h"
 
 namespace tflite {
@@ -98,10 +99,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                                tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8:
-      reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),
-                               tflite::micro::GetTensorData<int8_t>(input),
-                               tflite::micro::GetTensorShape(output),
-                               tflite::micro::GetTensorData<int8_t>(output));
+      // AAML: contiguous-run copy when the innermost axis is kept in place.
+      if (!fast_ops::TransposeInt8(params, tflite::micro::GetTensorShape(input),
+                                   tflite::micro::GetTensorData<int8_t>(input),
+                                   tflite::micro::GetTensorShape(output),
+                                   tflite::micro::GetTensorData<int8_t>(output))) {
+        reference_ops::Transpose(params, tflite::micro::GetTensorShape(input),
+                                 tflite::micro::GetTensorData<int8_t>(input),
+                                 tflite::micro::GetTensorShape(output),
+                                 tflite::micro::GetTensorData<int8_t>(output));
+      }
       break;
     default:
       MicroPrintf(

@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "tensorflow/lite/micro/micro_utils.h"
+#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 namespace ops {
@@ -342,6 +343,29 @@ TfLiteStatus SqrtEval(TfLiteContext* context, TfLiteNode* node) {
   return EvalNumeric(context, node, std::sqrt);
 }
 
+// AAML: same per-element work as EvalImplQuantized, restricted to index 0 of
+// the second-to-last axis (the only part consumed, see cls_skip.h). The other
+// rows hold stale data and must not be validated.
+TfLiteStatus RsqrtRow0Int8(TfLiteContext* context, TfLiteNode* node) {
+  const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
+  TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
+  TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt8);
+  const int nd = input->dims->size;
+  const size_t num_elements = ElementCount(*input->dims);
+  const size_t last = nd >= 1 ? input->dims->data[nd - 1] : 1;
+  const size_t rows_axis = nd >= 2 ? input->dims->data[nd - 2] : 1;
+  const int8_t* in_data = tflite::micro::GetTensorData<int8_t>(input);
+  int8_t* out_data = tflite::micro::GetTensorData<int8_t>(output);
+  for (size_t i = 0; i < num_elements; ++i) {
+    if (last == 0 || rows_axis == 0 || (i / last) % rows_axis != 0) continue;
+    TF_LITE_ENSURE_OK(context, elementwise::validate_input_func<int8_t>(
+                                   context, node, in_data[i]));
+    out_data[i] = elementwise::RsqrtEvalQuantized<int8_t>(context, node,
+                                                          in_data[i]);
+  }
+  return kTfLiteOk;
+}
+
 TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
   const auto* op_data = static_cast<const OpDataAbsRsqrt*>(node->user_data);
   TfLiteType type = op_data->input_type;
@@ -351,6 +375,7 @@ TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
           context, node, [](float f) { return 1.f / std::sqrt(f); },
           /*validate_input_func=*/nullptr, type);
     case kTfLiteInt8:
+      if (cls_skip::Row0Only()) return RsqrtRow0Int8(context, node);
       return EvalImplQuantized<int8_t>(context, node,
                                        elementwise::RsqrtEvalQuantized,
                                        elementwise::validate_input_func, type);

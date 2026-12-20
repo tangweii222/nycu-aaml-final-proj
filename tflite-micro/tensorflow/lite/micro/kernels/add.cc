@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "fast_ops.h"  // AAML: fast int8 element-wise kernels
 
 namespace tflite {
 
@@ -78,7 +79,15 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
 
   switch (output->type) {
     case kTfLiteInt8: {
-      if (need_broadcast) {
+      if (fast_ops::AddInt8(
+              op_params, tflite::micro::GetTensorShape(input1),
+              tflite::micro::GetTensorData<int8_t>(input1),
+              tflite::micro::GetTensorShape(input2),
+              tflite::micro::GetTensorData<int8_t>(input2),
+              tflite::micro::GetTensorShape(output),
+              tflite::micro::GetTensorData<int8_t>(output))) {
+        // AAML: fast path handled it (bit-exact with the reference below).
+      } else if (need_broadcast) {
         reference_integer_ops::BroadcastAdd4DSlow(
             op_params, tflite::micro::GetTensorShape(input1),
             tflite::micro::GetTensorData<int8_t>(input1),

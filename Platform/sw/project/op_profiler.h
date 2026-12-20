@@ -29,6 +29,10 @@ class OpProfiler : public tflite::MicroProfilerInterface {
   uint64_t t0_ = 0;
   Entry e_[kMaxTags] = {};
   int n_ = 0;
+  // Per op index (subgraph 0), summed over all samples.
+  static constexpr int kMaxOpIdx = 400;
+  uint32_t op_cycles_[kMaxOpIdx] = {};
+  const char* op_tag_[kMaxOpIdx] = {};
 };
 
 #endif  // PLATFORM_SW_PROJECT_OP_PROFILER_H_

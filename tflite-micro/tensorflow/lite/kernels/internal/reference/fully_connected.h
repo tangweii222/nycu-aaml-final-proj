@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
+#include "cls_skip.h"
 #include "npu_gemm.h"  // Platform/sw/project: NPU GEMM driver
 
 namespace tflite {
@@ -334,12 +335,19 @@ inline void FullyConnectedInt8Npu(
   const int batches = FlatSizeSkipDim(output_shape, output_dim_count - 1);
   const int output_depth = output_shape.Dims(output_dim_count - 1);
   const int accum_depth = filter_shape.Dims(filter_dim_count - 1);
-  // Tiny GEMVs (pooler / classifier, batches == 1) are cheaper on the CPU
-  // than the NPU setup + cache maintenance.
-  if (batches > 1 &&
+  // Last encoder layer: only row 0 ([CLS]) is consumed (see cls_skip.h).
+  const bool row0_only = cls_skip::Row0Only();
+  const int rows = row0_only ? 1 : batches;
+  // A single-row GEMV goes to the NPU when it is large enough to beat the
+  // setup + cache maintenance (board: the 512x512 pooler GEMV took ~3.9 M
+  // cycles on the CPU vs ~0.13 M on the NPU); the 512x2 classifier stays on
+  // the CPU.
+  const bool big_gemv =
+      static_cast<int64_t>(accum_depth) * output_depth >= 65536;
+  if ((rows > 1 || row0_only || big_gemv) &&
       npu_gemm_int8(input_data, accum_depth, params.input_offset, filter_data,
                     accum_depth, params.weights_offset, /*b_is_const=*/true,
-                    bias_data, output_data, output_depth, batches,
+                    bias_data, output_data, output_depth, rows,
                     output_depth, accum_depth, params.output_multiplier,
                     params.output_shift, params.output_offset,
                     params.quantized_activation_min,

@@ -22,6 +22,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/internal/portable_tensor_utils.h"
 #include "tensorflow/lite/kernels/internal/types.h"
+#include "cls_skip.h"
 #include "npu_gemm.h"  // Platform/sw/project: NPU GEMM driver
 
 namespace tflite {
@@ -260,7 +261,9 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                           accum_depth, filter_offset, /*b_is_const=*/false,
                           /*bias=*/nullptr,
                           reinterpret_cast<int8_t*>(out_ptr), lhs_rows,
-                          rhs_cols, lhs_rows, accum_depth, output_multiplier,
+                          // Last layer: only query row 0 is consumed.
+                          cls_skip::Row0Only() ? 1 : rhs_cols, lhs_rows,
+                          accum_depth, output_multiplier,
                           output_shift, output_offset, output_activation_min,
                           output_activation_max)) {
           continue;

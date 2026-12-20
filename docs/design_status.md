@@ -1,4 +1,4 @@
-# BERT-Medium NPU — 設計與進度（2026-12-20，Day 1，已上板）
+# BERT-Medium NPU — 設計與進度（2026-12-21，Day 2：CPU 端優化完成）
 
 > 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
 
@@ -14,6 +14,7 @@
 | RISC-V firmware 編譯 | ✅ | `make sw_build` 通過 |
 | Vivado timing / 資源（65 MHz） | ✅ | WNS +0.360 ns、WHS +0.012 ns，見 §5 |
 | 上板（65 MHz） | ✅ | **5/5 PASS**，連跑 3 次結果一致；每筆約 3.52 B cycles（54.2 s），見 §6 |
+| Day 2：CPU elementwise 快速路徑 + 最後一層 [CLS] 跳過 | ✅ | board **5/5 PASS**；每筆 **約 0.49 B cycles**（3.52 B → 0.49 B，約 7.2 倍）；host self-test 2240 次呼叫全部逐 byte 等於 reference，見 §6.2 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -109,16 +110,47 @@ C[m][n]   = clamp(MultiplyByQuantizedMultiplier(acc, mult, shift) + out_off, act
   * 實測 FC 每筆約 37.6 M cycles，跟 RTL sim 的估計（約 29 M）接近，所以真實 DDR 延遲沒有造成明顯影響。
 * ⚠️ **踩雷**：`runtime/linker.ld` 沒有 `KEEP(.init_array)`，所以有 vtable 的 C++ 全域物件**不會被建構**（vptr = 0，第一次 virtual call 就跳到位址 0，程式卡死）。profiler 因此改成 stack 物件（`Platform/sw/project/op_profiler.h`）。**以後所有 global 物件都只能用 POD。**
 
+### 6.2 Day 2：CPU 端優化（board，65 MHz，`-DNPU_OP_PROFILE=1`，每筆平均）
+
+每一步都先在 host 驗證：最終輸出 bytes 跟原版相同，self-test 2240 次呼叫全部 bit-exact（`host_sim`，`-DFAST_OPS_SELFTEST=1`）。之後才上板，而且每一步上板都是 5/5 PASS。
+
+| 版本 | 每筆 cycles | 主要變化 |
+|---|---:|---|
+| Day 1（NPU only） | 3.52 B | — |
+| `fast_ops` v1：strided broadcast walk + 256-entry tables | 1.012 B | SOFTMAX 4.83 B → 0.40 B（5 筆合計） |
+| 去掉 assert，`Srdhm`/`Requant` 改成無分支的 exact 改寫 | 0.736 B | MUL 減半 |
+| `.sbss` 修正之後 [CLS] 跳過才生效，TRANSPOSE 改成連續段複製 | 0.590 B | 最後一層的 32 個 op 只算 row 0 |
+| dense op 用單調 step table 做 requant，mask 改用 col-LUT | 0.547 B | ADD/SUB/MUL −10% |
+| dense row kernel（獨立 noinline），softmax 依 `d` memo | 0.509 B | SOFTMAX −26% |
+| MEAN 改用 word 加總，BMM 的 V 轉置改用專用函式 | 0.503 B | MEAN −28% |
+| 查表迴圈改用 word I/O，pooler FC 改走 NPU | **0.487 B** | pooler 3.9 M → 0.13 M |
+
+**正式 build**（預設 `make sw_build`，不開 profiler）：連跑兩次都是 **5/5 PASS**，5 筆合計分別是 2,429,885,341 和 2,429,884,164 cycles，也就是 **37.38 s**（Day 1 是 270.8 s）。
+
+最終的 op 分布（profile build，5 筆合計 2.437 B cycles）：ADD 27.4%、MUL 20.5%、BMM 11.1%、SOFTMAX 10.3%、SUB 9.7%、FC 6.5%、SQDIFF 4.9%、MEAN 3.4%、TRANSPOSE 2.9%、RESHAPE 2.3%。
+
+**做法摘要**（`Platform/sw/project/fast_ops.cc`、`cls_skip.cc`）：
+* **Exact 改寫**：`gemmlowp::SaturatingRoundingDoublingHighMul(a, b)` 在 `b ≥ 0` 時等於 `(a·b + 2^30) >> 31`（證明寫在程式註解裡），`RoundingDivideByPOT` 改成無分支寫法。在 host 上用 400 萬組 (a, b) 對照 gemmlowp，全部一致。
+* **Table 化**：結果只跟一個 int8 有關的地方都建 256-entry table：每個 input 的 rescale、softmax 的 `exp(-d)`、scalar 運算元、row scalar（例如 `x - mean[r]`、`rsqrt[r]·gamma`），以及 distinct 值很少的 broadcast 向量（attention mask 只有兩種值）。表都是用 reference 的同一個函式算出來的，所以結果不變。
+* **單調 step table**：requant 後的 `g(raw)` 對 raw 單調不減，把 raw 範圍切成 4096 個 bucket，bucket 兩端值相同就直接查表，跨越輸出邊界的 bucket 才用 exact 公式重算。這個 table 只值得用在 dense 的 full×full op，因為每次建表要做 4097 次 exact eval。
+* **[CLS] 跳過**：`cls_skip::Plan()` 在 `AllocateTensors()` 裡從 `STRIDED_SLICE` 往回推，看每個 op 是否只有 row 0 會被用到（不寫死任何 op 編號）。最後推出 32 個 op（Q 投影、QK^T、scale/mask/softmax、PV、O 投影、兩個 LN、FFN）。K 和 V 仍然整個計算。
+
+**踩雷 / 量測心得**：
+* ⚠️ **`.sbss` 不會被清零**：template 的 `crt0.s`/`linker.ld` 只清 `.bss .bss.*`。RISC-V GCC 會把 ≤ 8 byte 的 global 放進 `.sbss`，開機時是上一次留在 DDR 的殘值。`cls_skip` 一開始就是因為這樣在板子上沒有生效（host 上正常）。解法是把狀態包進一個大於 8 byte 的 struct（`cls_skip::State`），並用 `static_assert` 確保大小。linker script 沒有動。
+* ⚠️ **增量 build 不會重新同步 `tflite-micro/`**（`tflm_patches/` 會）。改了 `tflite-micro/` 底下的檔案之後，要先 `rm -rf build/<dir>` 再 build。
+* RESHAPE（64 KB memcpy）不論用 byte copy 還是 word copy，都是約 5.6 cycles/byte，代表它完全受記憶體頻寬限制。
+* word I/O 只對純查表迴圈有幫助（約 −20%）；用在 dense step 迴圈和 softmax 反而變慢，所以那兩個保留 byte 存取。另外 code layout 會讓沒改到的 op 也有 ±20% 的波動（MEAN 就曾經這樣），所以每次改動都要看完整的 per-op 表再下結論。
+
 ## 7. 下一步優化（供分工討論）
+
+Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）都已經做完，見 §6.2。以下是剩下的方向：
 
 | 方向 | 預期效益 | 難度 | 依據 |
 |---|---|---|---|
-| **Softmax**：exp 改查 LUT（int8 輸入，`x - max` 只有 256 種值，表可以在 Prepare 建好，Prepare 不算進計時） | 27% 的大頭，有機會快好幾倍 | 中 | Lec 7 量化 |
-| **LayerNorm 鏈 / ADD / MUL / SUB / MEAN / SQDIFF**：去掉 6D broadcast slow path，改寫 `[125x512]` 專用的快速路徑，或直接融合成一個 LayerNorm kernel（需 bit-exact） | 合計約 68% | 中 | Lab 4 elementwise、助教允許 kernel fusion |
-| 動態跳過：最後一層只算 `[CLS]` row（含 attention 的 query row 0） | 最後一層的 elementwise 和 softmax 幾乎全省，約占總時間的 1/8 | 低 | 助教核准 #3、#4 |
-| BMM 去掉 SW 補齊複製（HW 支援非對齊 row、byte-strobe 寫回） | 實測 BMM 占 1.6%，收益小 | 中 | — |
-| A 載入與上一個 GEMM 重疊、加大 TN（16） | NPU 只占 2.6%，**暫不值得做** | 中高 | Lec 6 |
 | 時脈往上試（70 / 75 MHz） | 全部線性變快 | 低（看 slack） | 規格允許 5 MHz 為單位 |
+| BMM driver：QK^T 不再把 B 複製來補 3 個 row（N=125→128），直接讓 NPU 多讀 | BMM 占 11%，其中有一部分是複製 | 中 | `npu_gemm.cc` |
+| LN 鏈融合，逐 row 執行（中間結果都留在 cache） | 只省記憶體流量，估計 ≤ 4% | 中高 | 助教允許 kernel fusion |
+| A 載入與上一個 GEMM 重疊、加大 TN | NPU 計算本身只占一小部分 | 中高 | Lec 6 |
 
 ## 8. 修改的檔案（README 要給助教看）
 
@@ -127,4 +159,6 @@ C[m][n]   = clamp(MultiplyByQuantizedMultiplier(acc, mult, shift) + out_off, act
 * `tflite-micro/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。
 * `tflite-micro/.../micro/kernels/fully_connected.cc`：int8 路由到 NPU 版本。屬於「與模型相關的 TFLM op 檔」；原 reference 版本在 `integer_ops/` 下，不在必改清單內，所以需要這行路由。
 * `Platform/sw/project/npu_gemm.{h,cc}`：新增的 driver。
+* `Platform/sw/project/fast_ops.{h,cc}`、`cls_skip.{h,cc}`：Day 2 的 CPU 快速路徑和 [CLS] 跳過。
+* `tflite-micro/.../micro/kernels/{add,sub,mul_common,squared_difference,reduce_common,softmax,elementwise,reshape}.cc`、`micro/micro_graph.cc`、`Platform/sw/tflm_patches/.../{transpose,batch_matmul}.cc`：hook 進 `fast_ops` / `cls_skip`（完整清單見 README）。
 * `host_sim/`：開發用模擬器，不影響 `make prog` / `make run`。

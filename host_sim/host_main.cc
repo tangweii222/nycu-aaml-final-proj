@@ -17,6 +17,8 @@
 extern void reset_profile_state();
 extern void print_profile_summary();
 extern "C" void npu_model_report();
+#include "fast_ops.h"
+#include "cls_skip.h"
 
 alignas(16) static uint8_t tensor_arena[TENSOR_ARENA_SIZE];
 
@@ -101,6 +103,8 @@ int main(int argc, char** argv) {
 
   bool prof = false;
   if (argc > 1 && !strcmp(argv[1], "--prof")) { prof = true; --argc; ++argv; }
+  // --no-skip: disable last-layer [CLS]-row skipping (for A/B comparison).
+  if (argc > 1 && !strcmp(argv[1], "--no-skip")) { cls_skip::SetEnabled(false); --argc; ++argv; }
   bool run[5] = {argc <= 1, argc <= 1, argc <= 1, argc <= 1, argc <= 1};
   for (int i = 1; i < argc; ++i) { int s = atoi(argv[i]); if (s >= 0 && s < 5) run[s] = true; }
 
@@ -110,6 +114,9 @@ int main(int argc, char** argv) {
                                        nullptr, prof ? &g_prof : nullptr);
   if (interpreter.AllocateTensors() != kTfLiteOk) { printf("AllocateTensors failed\n"); return 2; }
   printf("Arena used: %u bytes\n", (unsigned)interpreter.arena_used_bytes());
+  printf("cls_skip: %d ops planned row-0-only:", cls_skip::LimitedOps());
+  for (int i = 0; i < 1024; ++i) if (cls_skip::IsLimited(i)) printf(" %d", i);
+  printf("\n");
 
   reset_profile_state();
   for (size_t s = 0; s < model_io_sample_count(); ++s) {
@@ -122,10 +129,20 @@ int main(int argc, char** argv) {
     if (interpreter.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 3; }
     auto t1 = std::chrono::steady_clock::now();
     model_io_verify_output(interpreter.output(0), s);
+    {
+      const TfLiteTensor* o = interpreter.output(0);
+      printf("raw output bytes:");
+      for (size_t k = 0; k < o->bytes; ++k) printf(" %d", (int)o->data.int8[k]);
+      printf("\n");
+    }
     printf("host time: %.2f s\n", std::chrono::duration<double>(t1 - t0).count());
   }
   print_profile_summary();
   if (prof) g_prof.Report();
   npu_model_report();
+#if FAST_OPS_SELFTEST
+  printf("fast_ops self-test: %u calls matched the reference byte-for-byte\n",
+         (unsigned)fast_ops::SelfTestCount());
+#endif
   return 0;
 }

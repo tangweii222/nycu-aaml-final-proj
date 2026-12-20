@@ -12,7 +12,7 @@ CXX      ?= g++
 CC       ?= gcc
 OPT      ?= -O2
 DEFS     := -DTFLM_MODEL_ENABLED=1 -DMODEL_NAME=\"bert_medium_int8.tflite\" \
-            -DTENSOR_ARENA_SIZE=8000000 -DCFU_SOFTWARE_DEFINED -DHOST_SIM=1 $(EXTRA_DEFS)
+            -DTENSOR_ARENA_SIZE=8000000 -DCFU_SOFTWARE_DEFINED -DHOST_SIM=1 -DFAST_OPS_SELFTEST=1 $(EXTRA_DEFS)
 INC      := -I$(SW)/app -I$(SW)/project -I$(SW)/models -I$(BUILD)/gen -I$(SRC) \
             -I$(SRC)/third_party/flatbuffers/include -I$(SRC)/third_party/gemmlowp \
             -I$(SRC)/third_party/ruy
@@ -34,7 +34,7 @@ TFLM_SRCS = $(shell find $(SRC)/tensorflow -name '*.cc' | grep -vE '_test.cc|_te
             $(SRC)/third_party/fft2d/fft4g.c
 TFLM_OBJS = $(patsubst $(SRC)/%,$(OBJ)/%.o,$(TFLM_SRCS))
 APP_SRCS  = $(SW)/app/model_io.cc $(SW)/project/tflm_ops.cc $(SW)/models/bert_stream_fe_profile.cc \
-            $(SW)/project/npu_gemm.cc host_main.cc npu_model.cc model_blob.S
+            $(SW)/project/npu_gemm.cc $(SW)/project/fast_ops.cc $(SW)/project/cls_skip.cc host_main.cc npu_model.cc model_blob.S
 APP_OBJS  = $(patsubst %,$(OBJ)/app/%.o,$(notdir $(APP_SRCS)))
 
 all: sync

@@ -26,6 +26,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "fast_ops.h"  // AAML: fast int8 row/column transpose
 #include "tensorflow/lite/micro/micro_log.h"
 
 namespace tflite {
@@ -258,7 +259,13 @@ TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
     TransposeRowsColumnsImpl<float>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt8) {
-    TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
+    // AAML: dedicated last-two-axes swap instead of the generic transpose.
+    if (!fast_ops::TransposeLast2Int8(
+            tflite::micro::GetTensorShape(&tensor_in),
+            tflite::micro::GetTensorData<int8_t>(&tensor_in),
+            tflite::micro::GetTensorData<int8_t>(tensor_out))) {
+      TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
+    }
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt16) {
     TransposeRowsColumnsImpl<int16_t>(tensor_in, tensor_out);
