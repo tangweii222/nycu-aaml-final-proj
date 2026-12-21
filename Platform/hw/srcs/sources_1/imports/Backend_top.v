@@ -412,8 +412,13 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
 // compare + the ALU's carry-chain adder on the path feeding
 // redirect_valid_o, which fans out to the whole frontend instruction
 // buffer's flush logic and blew timing by -2.8ns when first tried.
-wire [31:0] id_jalr_target = reg_data1_out + decode_imm;
-wire        id_jalr_target_valid = ~id_rs1_hazard;
+// AAML (timing): only RAS-predicted returns use this target, and a return
+// (jalr x0, 0(ra)) has imm = 0, so the target is the register itself; the
+// 32-bit add after the negedge register-file read (half a cycle) is gone.
+// A jalr with imm != 0 is marked invalid -> the existing "unsure -> flush"
+// fallback in EX_jalr_mispredicted, never a wrong result.
+wire [31:0] id_jalr_target = reg_data1_out;
+wire        id_jalr_target_valid = ~id_rs1_hazard & (decode_imm == 32'd0);
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/

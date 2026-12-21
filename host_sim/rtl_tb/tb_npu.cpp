@@ -433,7 +433,8 @@ int main(int argc, char** argv) {
   dut = new VNPU;
   dut->rst_n = 0; dut->NPU_start = 0;
   for (int i = 0; i < 5; ++i) tick();
-  dut->rst_n = 1; tick();
+  dut->rst_n = 1;
+  for (int i = 0; i < 4; ++i) tick();   // the NPU re-times its reset (2-cycle release)
 
   // Optional fixed DDR latencies (all modes): NPU_RLAT / NPU_BLAT cycles.
   if (getenv("NPU_RLAT")) rlat = atoi(getenv("NPU_RLAT"));

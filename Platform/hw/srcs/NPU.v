@@ -166,6 +166,18 @@ module NPU #(
     wire [7:0]     mt_total = (cfg_m + TM - 1) / TM;       // ceil(M/TM)
 
     // ------------------------------------------------------------------
+    // Local reset: asynchronous assert, synchronous release, driver replicated
+    // by Vivado (max_fanout) so the recovery paths to the NPU's registers do
+    // not have to cross the die from the SoC reset block.
+    // ------------------------------------------------------------------
+    reg rst_n_m;
+    (* max_fanout = 128 *) reg rst_n_l;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin rst_n_m <= 1'b0; rst_n_l <= 1'b0; end
+        else        begin rst_n_m <= 1'b1; rst_n_l <= rst_n_m; end
+    end
+
+    // ------------------------------------------------------------------
     // CPU command handling / top-level run control
     // ------------------------------------------------------------------
     reg running;       // RUN in progress
@@ -180,8 +192,8 @@ module NPU #(
 
     wire all_done;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             NPU_out   <= 32'd0;
             NPU_done  <= 1'b0;
             running   <= 1'b0;
@@ -319,8 +331,8 @@ module NPU #(
     reg                rd_bias_set;
     reg  [TNI_W-1:0]   rd_bias_idx;
     integer bi, bj;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             for (bi = 0; bi < 2; bi = bi + 1)
                 for (bj = 0; bj < TN; bj = bj + 1) bias_r[bi][bj] <= 32'sd0;
         end else if (rd_we_bias) begin
@@ -339,8 +351,8 @@ module NPU #(
     wire       cp_set_release;   // compute finished with a set
     wire       cp_rel_set;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             set_full <= 2'b00; set_tile[0] <= 0; set_tile[1] <= 0;
         end else if (run_pulse) set_full <= 2'b00;
         else begin
@@ -411,8 +423,8 @@ module NPU #(
     wire [10:0] cap64       = (words_to_4k > 11'd64) ? 11'd64 : words_to_4k;
     wire [10:0] burst_words = (rd_rem < cap64) ? rd_rem : cap64;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             rs <= RS_IDLE; job <= JOB_A; rd_m <= 0; rd_j <= 0; rd_t <= 0;
             rd_row_base <= 0; rd_addr <= 0; rd_rem <= 0; rd_ptr <= 0; rd_beat <= 0;
             g_arvalid <= 1'b0; g_araddr <= 0; ar_len_r <= 0;
@@ -598,8 +610,8 @@ module NPU #(
     wire issue = cp_in_tile && !stall;
 
     integer i, j, l;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             cp_active <= 0; cp_t <= 0; cp_mt <= 0; cp_kw <= 0; cp_in_tile <= 0;
             cp_re <= 0; cp_addr_a <= 0; cp_addr_b <= 0;
             p_v <= 0; p_first <= 0; p_last <= 0; p_tlast <= 0; p_set <= 0; p_mt <= 0; p_t <= 0;
@@ -678,8 +690,8 @@ module NPU #(
 
     // capture finished tile (acc + this beat's psum) into the shadow
     reg sh_release;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             sh_busy <= 1'b0; sh_mt <= 0; sh_t <= 0;
         end else begin
             if (cap_fire) begin
@@ -727,8 +739,8 @@ module NPU #(
     reg signed [31:0] q4_s, q5_r;
     reg        [7:0]  q6_b;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             dr_active <= 0; dr_i <= 0; dr_j <= 0; sh_release <= 0;
             {q0_v, q1_v, q2_v, q3_v, q4_v, q5_v, q6_v} <= 0;
             {q0_eor, q1_eor, q2_eor, q3_eor, q4_eor, q5_eor, q6_eor} <= 0;
@@ -799,8 +811,8 @@ module NPU #(
     // the FIFO push) so the FIFO never overflows
     wire rif_inc = dr_active && (dr_j == 0) && dr_row_ok;
     wire rif_dec = q6_v && q6_eor;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) rows_in_flight <= 0;
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) rows_in_flight <= 0;
         else rows_in_flight <= rows_in_flight + (rif_inc ? 4'd1 : 4'd0) - (rif_dec ? 4'd1 : 4'd0);
     end
 
@@ -817,8 +829,8 @@ module NPU #(
     wire           wf_push = q6_v && q6_eor;
     wire           wf_pop;
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             pk_data <= 0; pk_cnt <= 0; wf_wp <= 0; wf_rp <= 0; wf_count <= 0;
         end else begin
             if (q6_v) begin
@@ -874,8 +886,8 @@ module NPU #(
         end
     endfunction
 
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) begin
             ws <= WS_IDLE; ws_pop <= 0; w_data <= 0; w_strb <= 0; w_k <= 0; w_left <= 0;
             w_blen <= 0; w_base <= 0; w_beat <= 0;
             g_awvalid <= 0; g_awaddr <= 0; g_awlen <= 0;
@@ -940,8 +952,8 @@ module NPU #(
     // (only the GEMM engine writes while running; BREADY is tied high)
     wire b_inc = running && g_wvalid && g_wlast && M_AXI_WREADY;
     wire b_dec = running && M_AXI_BVALID;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) b_pend <= 4'd0;
+    always @(posedge clk or negedge rst_n_l) begin
+        if (!rst_n_l) b_pend <= 4'd0;
         else b_pend <= b_pend + (b_inc ? 4'd1 : 4'd0) - (b_dec ? 4'd1 : 4'd0);
     end
 
@@ -959,7 +971,7 @@ module NPU #(
     wire [7:0]  e_arlen, e_awlen;
     wire        e_arvalid, e_rready, e_awvalid, e_wlast, e_wvalid;
     NPU_EW u_ew (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n_l),
         .cfg_we(ew_cmd && funct7_i[2:0] != 3'd7), .cfg_sel(funct7_i[2:0]),
         .cfg_rs1(rs1_i), .cfg_rs2(rs2_i),
         .start(ew_cmd && funct7_i[2:0] == 3'd7), .done(ew_done),
@@ -975,7 +987,7 @@ module NPU #(
     wire [3:0]  s_wstrb;
     wire        s_arvalid, s_rready, s_awvalid, s_wlast, s_wvalid;
     NPU_SM u_sm (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n_l),
         .cmd(sm_cmd), .sel(funct7_i[2:0]), .rs1(rs1_i), .rs2(rs2_i),
         .done(sm_done), .result(sm_result),
         .araddr(s_araddr), .arlen(s_arlen), .arvalid(s_arvalid), .arready(M_AXI_ARREADY),
@@ -989,7 +1001,7 @@ module NPU #(
     wire [7:0]  c_arlen, c_awlen;
     wire        c_arvalid, c_rready, c_awvalid, c_wlast, c_wvalid;
     NPU_CP u_cp (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_n_l),
         .cfg_we(cp_cmd && funct7_i[2:0] != 3'd7), .cfg_sel(funct7_i[2:0]),
         .cfg_rs1(rs1_i), .cfg_rs2(rs2_i),
         .start(cp_cmd && funct7_i[2:0] == 3'd7), .done(cp_done),
@@ -1611,22 +1623,34 @@ module NPU_SM (
 
     // ---------------- running max over the row bytes as they arrive ----------------
     // byte position p = 4 * word + lane is part of the row when c_off <= p < c_off + D
+    // Two stages (timing): mask the bytes outside the row to -128, then a
+    // 2-level max tree merged into rmax. The last word lands in rmax 2 cycles
+    // after its R beat; the element pipeline reads rmax at the earliest 5
+    // cycles after it (S_AR -> S_SUMGO -> S_SUM -> stages 1..3).
     wire [10:0] p_end = {9'd0, c_off} + {1'b0, c_d};
-    reg  signed [7:0] lane_max;
+    reg        mx_v;
+    reg [31:0] mx_b;
     integer li;
-    always @(*) begin
-        lane_max = rmax;
-        for (li = 0; li < 4; li = li + 1) begin
-            if (({1'b0, mw_idx[7:0], 2'b00} + li) >= {9'd0, c_off} &&
-                ({1'b0, mw_idx[7:0], 2'b00} + li) < p_end &&
-                $signed(mw_data[8*li +: 8]) > lane_max)
-                lane_max = mw_data[8*li +: 8];
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            mx_v <= 1'b0; mx_b <= 32'h80808080;
+        end else begin
+            mx_v <= mw_v && mw_dst == D_ROW;
+            for (li = 0; li < 4; li = li + 1)
+                mx_b[8*li +: 8] <= (({1'b0, mw_idx[7:0], 2'b00} + li) >= {9'd0, c_off} &&
+                                    ({1'b0, mw_idx[7:0], 2'b00} + li) < p_end)
+                                   ? mw_data[8*li +: 8] : 8'h80;
         end
     end
+    wire signed [7:0] mx0 = mx_b[7:0],   mx1 = mx_b[15:8];
+    wire signed [7:0] mx2 = mx_b[23:16], mx3 = mx_b[31:24];
+    wire signed [7:0] mx01 = (mx0 > mx1) ? mx0 : mx1;
+    wire signed [7:0] mx23 = (mx2 > mx3) ? mx2 : mx3;
+    wire signed [7:0] mxw  = (mx01 > mx23) ? mx01 : mx23;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) rmax <= -8'sd128;
         else if (st == S_IDLE && cmd && sel == 3'd1) rmax <= -8'sd128;
-        else if (mw_v && mw_dst == D_ROW) rmax <= lane_max;
+        else if (mx_v && mxw > rmax) rmax <= mxw;
     end
 
     // ---------------- element pipeline ----------------

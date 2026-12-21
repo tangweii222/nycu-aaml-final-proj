@@ -19,6 +19,7 @@
 | Day 3（續）：GEMM 直接讀寫任意 byte 對齊的 A / B / C（不再複製） | ✅ | board **5/5 PASS**；每筆 **約 0.126 B cycles**（5 筆 628.4 M cycles、**9.67 s**）；Vivado **WNS +0.139 ns、WHS +0.008 ns**，見 §3.2、§6.3 |
 | Day 4：GEMM writer 改成 posted writes（不等每段的 B response） | ✅ | board **5/5 PASS**；5 筆 **593.8 M cycles、9.13 s**（−5.5%）；BMM 每次 RUN 約 3 倍快；Vivado **WNS +0.255 ns、WHS +0.009 ns**，見 §3.3、§6.4 |
 | Day 4（續）：NPU 加入 strided copy engine（TRANSPOSE、RESHAPE） | ✅ | board **5/5 PASS**；5 筆 **509.4 M cycles、7.84 s**（−14.2%）；TRANSPOSE 74.5 M → 10.5 M、RESHAPE 29.0 M → 10.0 M；Vivado **WNS +0.175 ns、WHS +0.014 ns**，見 §3.4、§6.5 |
+| Day 5：時脈 65 → **70 MHz**（CPU / NPU timing 修正） | ✅ | board **5/5 PASS**；5 筆 **512.2 M cycles、7.316 s**（−6.7%；cycles +0.55%）；Vivado **WNS +0.019 ns、WHS +0.016 ns**，見 §3.5、§6.6 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -103,6 +104,21 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **SoC 限制**：block design 裡 SmartConnect 的 `NUM_READ_OUTSTANDING` / `NUM_WRITE_OUTSTANDING` 都是 2（不能改）。testbench 加了 `NPU_MAXR` / `NPU_MAXW` 模擬這個限制；但 posted-write 版本在板上的 QKᵀ（27.1 K cycles）比 `NPU_MAXW=2` 的模擬（45 K）快很多，所以板上實際接受的寫入數應該不只 2。讀取最差情況（rlat 45、只能 2 筆）下 head split 一個 tensor 約 46 K cycles。
 * **RTL sim**（0% stall，rlat 15、blat 34）：RESHAPE 64,000 bytes 16.9 K cycles（3.79 B/cycle）；head split 8 個 head 17.8 K、merge 19.6 K（含 config 指令）。
 * **成本**：SoC LUT 36,427 → 37,197（+770）；WNS +0.175 ns、WHS +0.014 ns。
+
+### 3.5 Day 5：時脈 65 → 70 MHz（timing 修正）
+
+時脈只由 `Platform/sw/app/platform_config.h` 的 `PLATFORM_CLOCK_HZ` 決定（`build_SoC.tcl` 讀它設定 clk_wiz 的 CLKOUT2），現在是 `70000000u`。65 MHz 的 routed checkpoint 中，最差的幾類路徑與對應修改：
+
+| 路徑（65 MHz slack） | 修改 | 檔案 |
+|---|---|---|
+| reset recovery：`proc_sys_reset` → CPU / NPU 數千個 async-reset flop（+0.175） | 在 CPU 與 NPU 內各加一組本地 reset（async assert、兩級 sync release，`max_fanout`）；`tb_npu.cpp` reset 後多等 4 cycles | `CPU.v`、`NPU.v` |
+| CPU：`EX_MEM` → `dispatch_is_fast` → dcache 位址 mux → tag LUTRAM → hit → `mem_confirmed_hit` → `admit_stall` → inst / pc queue CE（+0.249） | dcache 位址 mux 的選擇改成一個 register `own_q`：預設是 EX/MEM 的位址，只有 slow path（LSU / MMU）在途中時才換成 MMU 的位址 | `MEM.v` |
+| CPU：register file（negedge 寫入，半個 cycle）→ 32-bit adder → `jalr_target` | RAS 預測的 return（`jalr x0, 0(ra)`）imm = 0，直接用 register 值；imm ≠ 0 的 `jalr` 標成 invalid，走原本「不確定就 flush」的路徑（不會算錯，cycles +0.55%） | `Backend_top.v` |
+| NPU：softmax engine 的 row max（`c_off` → `rmax`，19 級，+0.602） | max 拆成兩級 pipeline（先暫存一個 word，再做 4 → 1 比較） | `NPU.v`（`NPU_SM`） |
+
+* ⚠️ **`MEM.v` 第一版的錯誤（已修正）**：第一版用 `slow_own`（slow path 的 dispatch 到 writeback）決定位址。LSU 的 `cbo.flush / clean / inval` 是**一直保持到 MMU 回應的 level**，MMU 又再 register 一次，所以 access 結束後的那一個 cycle，dcache 仍看得到 strobe；那時 `slow_own` 已經放掉，位址換成 EX/MEM 裡下一條指令的值，殘留的 strobe 就作用在不相干的 cache line 上。結果仍然正確（5/5 PASS），但幾乎每次 access 都 miss：**每筆 34.7 G cycles（約 340 倍）**。修正：`own_q` 的 D = `slow_own` 的下一個值 OR LSU 的 flush / inval / writeback level，正好涵蓋那一個 cycle，且位址 mux 前仍只有一個 register。那一個 cycle 不可能有 fast path 的 dispatch：下一個 mem op 會在 ID 等到 `mem_busy` 放掉，最快兩個 cycle 後才 dispatch。
+* 用 bisect 確認：只把 `MEM.v` 換回舊版（其餘修改都保留）時，板上 512.15 M cycles、5/5 PASS（該版 WNS −0.058 ns，只用來 bisect）。
+* **75 MHz 尚未達成**（WNS −0.887 ns，1,551 個 endpoint）：剩下 (1) WB forwarding → branch compare → RAS flush → inst buffer，(2) dcache tag compare → hit → `admit_stall` → inst queue CE。兩者都需要再加 CPU pipeline 級數。
 
 ## 4. 驗證
 
@@ -206,6 +222,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 | + GEMM 直接讀寫任意對齊的 A / B / C（§3.2）、`.sbss` token 修正 | **628 M** | **9.67 s** | BMM 172 M → 82 M（copy_in / copy_out 87 M → 0） |
 | + GEMM posted writes（§3.3，Day 4） | **594 M** | **9.13 s** | BMM 82.5 M → 58.3 M、FC 156.9 M → 146.6 M（profile build） |
 | + strided copy engine：TRANSPOSE、RESHAPE（§3.4，Day 4） | **509 M** | **7.84 s** | TRANSPOSE 74.5 M → 10.5 M、RESHAPE 29.0 M → 10.0 M（profile build） |
+| + 時脈 70 MHz（§3.5，Day 5；本列時間 @70 MHz） | **512 M** | **7.316 s** | cycles +0.55%（`jalr` imm ≠ 0 改 flush） |
 
 * **正確性**：最後一版 5/5 PASS（628,295,869 cycles，每筆約 125.7 M；兩次 build 結果 628.39 M / 628.30 M）。Vivado：**WNS +0.139 ns、WHS +0.008 ns**；LUT 36,388（57.4%）、DSP 151 / 240、BRAM tile 94。NPU 本身 7.7 K LUT、147 DSP。
   * 754 M 那一版（GEMM 還要求對齊）：WNS +0.088 ns、WHS +0.014 ns，LUT 35,948（56.7%）、DSP 150；**從乾淨 clone + patch 重新合成並上板也是 5/5、754.05 M**。
@@ -274,6 +291,12 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * 每次約 60 K cycles 裡，engine 本身約 17–30 K（RTL sim），其餘主要是兩段 64 KB 的 cache walk（約 4,000 條 `cbo` 指令）。
 * profile 排序變成：FC 28.7%、**MEAN 16.4%（83.8 M，沒變過）**、ADD 13.8%、BMM 11.2%、MUL 10.4%、SOFTMAX 6.5%。
 
+### 6.6 Day 5：70 MHz（board）
+
+* 正式 build：**5/5 PASS，512,170,529 cycles，7.316 s @70 MHz**；每筆 102.4–102.5 M（65 MHz 版本每筆 101.8–102.0 M）。
+* Vivado：**WNS +0.019 ns、WHS +0.016 ns**，0 failing endpoints。
+* 第一版 `MEM.v`（§3.5 ⚠️）：WNS +0.153 ns，板上 5/5 PASS 但每筆 34.7 G / 52.1 G cycles，已捨棄。
+
 ## 7. 下一步優化（供分工討論）
 
 Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
@@ -285,12 +308,14 @@ Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完�
 | ~~attention 的 TRANSPOSE / RESHAPE 改 NPU strided copy~~ | Day 4 完成：103.5 M → 20.5 M | — | §3.4、§6.5 |
 | EW engine 把讀 / 算 / 寫重疊（chunk 雙緩衝）、一次處理一個 word | ADD/MUL/SUB/SQDIFF 合計約 25%（628 M 版本）；EW 相關 op（含 RESHAPE）板上 185.9 M cycles / 57.0 M 元素 ≈ 3.3 cycles/元素（含 driver 與建表），RTL sim 約 1.7 | 中 | §6.3 |
 | FC：PE 陣列加大（例如 TN 8 → 16） | FC 約 25%，已接近 128 MAC/cycle 上限 | 高：DSP 已用 151 / 240，加倍要 +128 DSP，放不下；要部分乘法器改回 LUT（LUT 57%，之前 LUT 多時 timing 就失敗過） | §3.1 |
-| 時脈往上（70 MHz） | 全部線性變快 | **高**：65 MHz 的 WNS 只有 +0.139 ns，最差路徑在 template CPU（EX/MEM forwarding → `pc_reg` / `inst_queue` CE，18–19 級 logic），70 MHz 要再擠出約 1.1 ns，需要改 CPU pipeline | §6.3 timing report |
+| ~~時脈往上（70 MHz）~~ | Day 5 完成：7.84 s → 7.316 s | — | §3.5、§6.6 |
+| 時脈 75 MHz | 約 −0.5 s | **高**：WNS −0.887 ns；剩 WB forwarding → branch → RAS flush，以及 dcache hit → `admit_stall`，要再加 CPU pipeline 級數 | §3.5 |
 | LN 鏈融合，逐 row 執行 | 只省記憶體流量 | 中高 | 助教允許 kernel fusion |
 
 ## 8. 修改的檔案（README 要給助教看）
 
 * `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`），並加上 strided copy engine `NPU_CP`（funct3 = 6）。
+* CPU（Day 5，timing）：`Platform/hw/srcs/sources_1/imports/CPU.v`（本地 reset）、`MEM.v`（dcache 位址選擇改由 register `own_q` 決定）、`Backend_top.v`（`jalr` 預測目標不經 adder）；`Platform/sw/app/platform_config.h`：`PLATFORM_CLOCK_HZ` = 70 MHz。
 * `tflite-micro/.../reference/fully_connected.h`：新增 `FullyConnectedInt8Npu`，**必改**。
 * `tflite-micro/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。
 * `tflite-micro/.../micro/kernels/fully_connected.cc`：int8 路由到 NPU 版本。屬於「與模型相關的 TFLM op 檔」；原 reference 版本在 `integer_ops/` 下，不在必改清單內，所以需要這行路由。

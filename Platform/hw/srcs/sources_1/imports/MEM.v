@@ -266,7 +266,36 @@ assign mem_confirmed_hit_o = dispatch_is_fast & dcache_hit_i;
 // reg_mem_mask_i/reg_mem_rd_i/reg_mem_wr_i are already held steady by
 // EX_MEM_Reg for the whole window, so no separate latch is needed here the
 // way the old mem_fast_addr_p/mem_fast_mask_p family required.
-wire mem_fast_hold = dispatch_is_fast | mem_fast_active;
+// AAML (timing): the select is no longer dispatch_is_fast | mem_fast_active.
+// That made the D-cache tag-array address wait for the dispatch decode, and
+// the tag compare -> hit -> mem_confirmed_hit_o -> PipelineCtrl admission
+// chain was the critical path of the whole SoC. Now the fast path's held
+// fields are the default and the slow path (lsu/mmu) owns the port from the
+// cycle after its own dispatch until its last strobe to the cache is gone.
+//
+// own_q is one register (no logic between it and the address mux). Its D is
+//   * the next value of "a slow access is in flight" (dispatch .. writeback),
+//   * OR lsu's cache-maintenance levels (dflush/dinvalidate/dwriteback). mmu.v
+//     re-registers those, so the cache still sees the strobe for one cycle
+//     after the access retires; the address must still be mmu's then, or the
+//     leftover strobe would act on whatever line EX/MEM points at next.
+// mmu's rd/wr strobes are one-cycle pulses inside the in-flight window. A fast
+// access can never dispatch while own_q is set: the next memory op waits in
+// ID until mem_busy drops, so it reaches dispatch two cycles after that.
+reg slow_own;
+wire slow_own_d = (req_p & ~dispatch_is_fast) ? 1'b1 :
+                  mem_writeback_valid_o       ? 1'b0 : slow_own;
+(* max_fanout = 32 *) reg own_q;
+always @(posedge clk_i or negedge rst_i) begin
+    if (~rst_i) begin
+        slow_own <= 1'b0;
+        own_q    <= 1'b0;
+    end else begin
+        slow_own <= slow_own_d;
+        own_q    <= slow_own_d | lsu_mmu_dflush | lsu_mmu_dinvalidate | lsu_mmu_dwriteback;
+    end
+end
+wire mem_fast_hold = ~own_q;
 assign dcache_daddr_o  = mem_fast_hold ? reg_mem_addr_i    : mmu_dcache_addr;
 assign dcache_data_o   = mem_fast_hold ? reg_mem_data_wr_i : mmu_dcache_data;
 assign dcache_mask_o   = mem_fast_hold ? reg_mem_mask_i    : mmu_dcache_mask;

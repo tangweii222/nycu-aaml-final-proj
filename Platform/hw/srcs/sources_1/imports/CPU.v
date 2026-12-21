@@ -84,9 +84,20 @@ module CPU(
     wire [31:0] cpu_resolve_pc;
     wire [31:0] cpu_resolve_target;
 
+    // AAML: local reset. The SoC reset (proc_sys_reset) fans out to every
+    // register of the core; re-time it here (asynchronous assert, synchronous
+    // release) and let Vivado replicate the driver, so the reset recovery paths
+    // start next to their loads instead of at the reset block.
+    reg rst_n_m;
+    (* max_fanout = 128 *) reg rst_n_l;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin rst_n_m <= 1'b0; rst_n_l <= 1'b0; end
+        else        begin rst_n_m <= 1'b1; rst_n_l <= rst_n_m; end
+    end
+
     Frontend_top u_Frontend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_n_l),
 
         .redirect_valid_i (cpu_redirect_valid),
         .redirect_pc_i    (cpu_redirect_pc),
@@ -115,7 +126,7 @@ module CPU(
 
     Backend_top u_Backend (
         .clk              (clk),
-        .rst_n            (rst_n),
+        .rst_n            (rst_n_l),
 
         .inst_rdy_i       (cpu_inst_rdy),
         .inst_pc_i        (cpu_inst_pc),
