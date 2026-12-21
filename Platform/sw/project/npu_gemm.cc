@@ -4,8 +4,14 @@
 #include <stdint.h>
 
 #include "cfu.h"
+#if NPU_OP_PROFILE
+#include "perf.h"
+#define PROF_T() perf_get_mcycle64()
+#else
+#define PROF_T() 0ull
+#endif
 
-NpuGemmStats g_npu_gemm_stats = {0, 0, 0};
+NpuGemmStats g_npu_gemm_stats = {0, 0, 0, 0, 0, 0, 0};
 
 namespace {
 
@@ -57,13 +63,11 @@ void cache_rows(const void* base, int rows, int row_bytes, int stride) {
 }
 
 // ---------------------------------------------------------------------------
-// Scratch buffers for operands that violate the hardware alignment rules
-// (e.g. attention: K = 125 or N = 125). Static: no dynamic allocation.
+// Scratch buffer for B when N is not a multiple of TN and reading TN-1 rows
+// past B would be more than 4 KiB. Static: no dynamic allocation.
 // ---------------------------------------------------------------------------
 constexpr int kScratchBytes = 64 * 1024;
-alignas(32) int8_t s_a[kScratchBytes];
 alignas(32) int8_t s_b[kScratchBytes];
-alignas(32) int8_t s_c[kScratchBytes];
 
 // Ordering barrier between the cache walk and RUN. The template pipeline has
 // no NPU admission gate (Lab 5 added one in PipelineCtrl.v): a cbo.flush may
@@ -71,24 +75,63 @@ alignas(32) int8_t s_c[kScratchBytes];
 // after the walk cannot complete until the D-cache is idle again (in-order
 // LSU), and feeding its value into RUN's rs2 creates a load-use dependency, so
 // RUN only issues after every preceding cache operation has finished.
+// s_sync_word is a 4-byte global, so GCC puts it in .sbss, which the
+// template's crt0 does not clear: its value is whatever DDR held at boot.
+// Only the load matters (ordering); its value is forced to 0 after the load,
+// so tokens added to operands (e.g. the softmax row length) stay exact.
 volatile uint32_t s_sync_word = 0;
 inline uintptr_t cache_sync_token() {
   uint32_t v = s_sync_word;
+#if defined(__riscv)
+  __asm__ volatile("and %0, %0, zero" : "+r"(v));
+#else
   __asm__ volatile("" : "+r"(v));
+  v = 0;
+#endif
   return (uintptr_t)v;
 }
 
 inline int round_up(int x, int m) { return (x + m - 1) / m * m; }
 inline bool aligned4(const void* p) { return ((uintptr_t)p & 3u) == 0; }
 
+// Little-endian funnel shift: the 4 bytes starting `sh` bytes into w0:w1.
+inline uint32_t funnel(uint32_t w0, uint32_t w1, int sh) {
+  return sh ? ((w0 >> (8 * sh)) | (w1 << (32 - 8 * sh))) : w0;
+}
+
+// dst (4-byte aligned rows) <- src (any alignment): `cols` bytes per row, then
+// pad up to cols_padded (a multiple of 4). Word stores; an unaligned source is
+// read as aligned words and funnel-shifted (reads at most 3 bytes past a row,
+// never past the next aligned word).
 inline void copy_rows(int8_t* dst, int dst_ld, const int8_t* src, int src_ld,
                       int rows, int cols, int cols_padded, int8_t pad) {
+  const int full = cols >> 2;
+  const int tail = cols & 3;
+  const uint32_t padw = 0x01010101u * (uint8_t)pad;
   for (int r = 0; r < rows; ++r) {
-    int8_t* d = dst + r * dst_ld;
+    uint32_t* d = reinterpret_cast<uint32_t*>(dst + r * dst_ld);
     const int8_t* s = src + r * src_ld;
-    int c = 0;
-    for (; c < cols; ++c) d[c] = s[c];
-    for (; c < cols_padded; ++c) d[c] = pad;
+    const int sh = (int)((uintptr_t)s & 3u);
+    const uint32_t* sw = reinterpret_cast<const uint32_t*>(s - sh);
+    int i = 0;
+    if (sh == 0) {
+      for (; i + 2 <= full; i += 2) { d[i] = sw[i]; d[i + 1] = sw[i + 1]; }
+      for (; i < full; ++i) d[i] = sw[i];
+    } else {
+      uint32_t w0 = sw[0];
+      for (; i < full; ++i) {
+        const uint32_t w1 = sw[i + 1];
+        d[i] = funnel(w0, w1, sh);
+        w0 = w1;
+      }
+    }
+    if (tail) {
+      uint32_t w = padw;
+      for (int k = 0; k < tail; ++k)
+        w = (w & ~(0xFFu << (8 * k))) | ((uint32_t)(uint8_t)s[4 * full + k] << (8 * k));
+      d[i++] = w;
+    }
+    for (; i < (cols_padded >> 2); ++i) d[i] = padw;
   }
 }
 
@@ -134,57 +177,48 @@ bool npu_gemm_int8(const int8_t* A, int lda, int32_t a_off,
 
   const int Kp = round_up(K, 4);
   const int Np = round_up(N, NPU_TN);
-  if (Kp > NPU_MAX_K) { g_npu_gemm_stats.fallbacks++; return false; }
+  if (Kp > NPU_MAX_K || N > 4095) { g_npu_gemm_stats.fallbacks++; return false; }
 
-  bool copy_a = !aligned4(A) || (lda & 3) || (K & 3);
-  bool copy_b = !aligned4(B) || (ldb & 3) || (K & 3) || (N != Np);
-  // C rows are written as TN-byte bursts: base and ldc must be TN-aligned so a
-  // burst never crosses a 4 KiB boundary.
-  bool copy_c = ((uintptr_t)C % NPU_TN) || (ldc % NPU_TN) || (N != Np);
-
-  // K padding must contribute zero: pad A with -a_off (or B with -b_off).
-  int8_t pad_a = 0, pad_b = 0;
-  if (K & 3) {
-    if (-a_off >= -128 && -a_off <= 127) {
-      pad_a = (int8_t)(-a_off);
-    } else if (-b_off >= -128 && -b_off <= 127) {
-      pad_b = (int8_t)(-b_off);
-    } else {
-      g_npu_gemm_stats.fallbacks++;
-      return false;
-    }
+  // The engine reads A / B rows at any byte address and any K (it pads the
+  // last word of a row with -a_off / -b_off) and writes only the first N
+  // columns of each C row with byte strobes, so operands are used in place.
+  // The one copy left: N not a multiple of TN makes the engine read up to TN-1
+  // rows past B (their outputs are masked); if that is more than 4 KiB the
+  // rows go through a scratch copy instead.
+  const bool b_overread_ok = (Np - N) * ldb <= 4096;
+  bool copy_b = (N != Np && !b_overread_ok);
+  // K padding must contribute zero: -a_off or -b_off must be an int8.
+  if ((K & 3) && !(-a_off >= -128 && -a_off <= 127) && !(-b_off >= -128 && -b_off <= 127)) {
+    g_npu_gemm_stats.fallbacks++;
+    return false;
   }
-  if ((copy_a && M * Kp > kScratchBytes) || (copy_b && Np * Kp > kScratchBytes) ||
-      (copy_c && M * Np > kScratchBytes)) {
+  if (copy_b && Np * Kp > kScratchBytes) {
     g_npu_gemm_stats.fallbacks++;
     return false;
   }
 
-  const int8_t* a = A; int a_ld = lda;
+  uint64_t t0 = PROF_T();
   const int8_t* b = B; int b_ld = ldb;
-  int8_t* c = C;       int c_ld = ldc;
-  if (copy_a) {
-    copy_rows(s_a, Kp, A, lda, M, K, Kp, pad_a);
-    a = s_a; a_ld = Kp;
-  }
   if (copy_b) {
-    copy_rows(s_b, Kp, B, ldb, N, K, Kp, pad_b);
+    copy_rows(s_b, Kp, B, ldb, N, K, Kp, 0);
     for (int r = N; r < Np; ++r)
       for (int k = 0; k < Kp; ++k) s_b[r * Kp + k] = 0;
     b = s_b; b_ld = Kp;
     b_is_const = false;
   }
-  if (copy_c) { c = s_c; c_ld = Np; }
 
+  uint64_t t1 = PROF_T();
   // Cache maintenance.
-  cache_rows<false>(a, M, Kp, a_ld);
-  if (!b_is_const) cache_rows<false>(b, Np, Kp, b_ld);
-  cache_rows<true>(c, M, Np, c_ld);
+  cache_rows<false>(A, M, K, lda);
+  if (!b_is_const) cache_rows<false>(b, Np, K, b_ld);
+  cache_rows<true>(C, M, N, ldc);
 
-  npu(NPU_REG_A, (uintptr_t)a, (uintptr_t)a_ld);
+  uint64_t t2 = PROF_T();
+  npu(NPU_REG_A, (uintptr_t)A, (uintptr_t)lda);
   npu(NPU_REG_B, (uintptr_t)b, (uintptr_t)b_ld);
-  npu(NPU_REG_C, (uintptr_t)c, (uintptr_t)c_ld);
-  npu(NPU_REG_DIM, (uintptr_t)((uint32_t)M | ((uint32_t)Np << 16)), (uintptr_t)Kp);
+  npu(NPU_REG_C, (uintptr_t)C, (uintptr_t)ldc);
+  npu(NPU_REG_DIM, (uintptr_t)((uint32_t)M | ((uint32_t)Np << 16)),
+      (uintptr_t)((uint32_t)K | ((uint32_t)N << 16)));
   npu(NPU_REG_OFF,
       (uintptr_t)(((uint32_t)a_off & 0xFFFFu) | ((uint32_t)b_off << 16)),
       (uintptr_t)(((uint32_t)out_off & 0xFFFFu) | (((uint32_t)act_min & 0xFFu) << 16) |
@@ -192,14 +226,13 @@ bool npu_gemm_int8(const int8_t* A, int lda, int32_t a_off,
   npu(NPU_REG_QUANT, (uintptr_t)(uint32_t)mult, (uintptr_t)(int32_t)shift);
   npu(NPU_REG_BIAS, (uintptr_t)bias, 0);
   npu(NPU_CMD_RUN, 0, cache_sync_token());  // rs2 ignored by hardware
+  uint64_t t3 = PROF_T();
 
-  if (copy_c) {
-    for (int r = 0; r < M; ++r) {
-      int8_t* d = C + r * ldc;
-      const int8_t* s = s_c + r * Np;
-      for (int n = 0; n < N; ++n) d[n] = s[n];
-    }
-  }
+  uint64_t t4 = PROF_T();
+  g_npu_gemm_stats.t_copy_in += t1 - t0;
+  g_npu_gemm_stats.t_cache += t2 - t1;
+  g_npu_gemm_stats.t_run += t3 - t2;
+  g_npu_gemm_stats.t_copy_out += t4 - t3;
   g_npu_gemm_stats.calls++;
   g_npu_gemm_stats.macs += (uint64_t)M * N * K;
   return true;

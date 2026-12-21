@@ -4,6 +4,8 @@
 #include <string.h>
 
 #include "cls_skip.h"
+#include "npu_ew.h"
+#include "npu_sm.h"
 #include "npu_gemm.h"
 #include "perf.h"
 
@@ -49,4 +51,14 @@ void OpProfiler::Print() const {
   }
   printf("NPU GEMM calls=%u fallbacks=%u\n", (unsigned)g_npu_gemm_stats.calls,
          (unsigned)g_npu_gemm_stats.fallbacks);
+  printf("NPU GEMM phases: copy_in=%lu cache=%lu run=%lu copy_out=%lu\n",
+         (unsigned long)g_npu_gemm_stats.t_copy_in, (unsigned long)g_npu_gemm_stats.t_cache,
+         (unsigned long)g_npu_gemm_stats.t_run, (unsigned long)g_npu_gemm_stats.t_copy_out);
+  extern uint64_t g_softmax_prof[3];
+  printf("SOFTMAX phases: tables=%lu max+sum=%lu output=%lu\n", (unsigned long)g_softmax_prof[0],
+         (unsigned long)g_softmax_prof[1], (unsigned long)g_softmax_prof[2]);
+  printf("NPU SM ops=%u rows=%u cpu_rows=%u\n", (unsigned)g_npu_sm_stats.ops,
+         (unsigned)g_npu_sm_stats.rows, (unsigned)g_npu_sm_stats.cpu_rows);
+  printf("NPU EW calls=%u rejects=%u elems=%lu\n", (unsigned)g_npu_ew_stats.calls,
+         (unsigned)g_npu_ew_stats.rejects, (unsigned long)g_npu_ew_stats.elems);
 }

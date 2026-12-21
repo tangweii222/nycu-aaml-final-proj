@@ -8,6 +8,15 @@
 #include "fast_ops.h"
 
 #include "cls_skip.h"
+#include "npu_ew.h"
+#include "npu_sm.h"
+#if NPU_OP_PROFILE
+#include "perf.h"
+uint64_t g_softmax_prof[3];  // table build, max+sum, output
+#define SM_T() perf_get_mcycle64()
+#else
+#define SM_T() 0ull
+#endif
 
 #include <algorithm>
 #include <limits>
@@ -210,7 +219,7 @@ constexpr int kMaxColLen = 1024;
 constexpr int kColLutMinRows = 4;
 
 #if FAST_OPS_SELFTEST
-uint32_t g_path_row = 0, g_path_col = 0, g_path_plain = 0, g_path_step = 0;
+uint32_t g_path_row = 0, g_path_col = 0, g_path_plain = 0, g_path_step = 0, g_path_npu = 0;
 #endif
 template <typename F>
 bool TryWalkLut(const Walk& w, const int8_t* d1, const int8_t* d2, int8_t* out,
@@ -491,6 +500,53 @@ bool TryScalar(const Walk& w, const RuntimeShape& s1, const int8_t* d1,
   return false;
 }
 
+
+// ---------------------------------------------------------------------------
+// NPU element-wise engine offload (npu_ew.h, NPU.v NPU_EW). Each operand's
+// broadcast pattern must be one the engine indexes directly: the full output
+// order, the innermost vector (COL), one value per outer row (ROW) or a single
+// value. The engine applies T1/T2 tables built here with the same exact
+// per-input arithmetic as the CPU paths, then raw = op(x, y) and the same
+// MultiplyByQuantizedMultiplier + clamp, so results are bit-identical.
+constexpr int kNpuEwMinElems = 512;
+
+struct EwPlan {
+  NpuEwOperand a, b;
+  int cols, n;
+};
+
+bool EwOperand(const Walk& w, const int st[4], const int8_t* d, int n, int rows,
+               NpuEwOperand* o) {
+  const bool row0 = w.rows2 != w.ext[2];
+  const int e[4] = {w.ext[0], w.ext[1], row0 ? 1 : w.ext[2], w.ext[3]};
+  const int row_st[4] = {e[1] * e[2], e[2], 1, 0};
+  bool scalar = true, full = true, col = true, row = true;
+  for (int i = 0; i < 4; ++i) {
+    if (e[i] <= 1) continue;
+    scalar = scalar && st[i] == 0;
+    full = full && st[i] == w.sto[i];
+    col = col && st[i] == (i == 3 ? 1 : 0);
+    row = row && st[i] == row_st[i];
+  }
+  o->p = d;
+  if (scalar) { o->mode = kNpuEwScalar; o->len = 1; return true; }
+  if (full) { o->mode = kNpuEwFull; o->len = n; return true; }
+  if (col) { o->mode = kNpuEwCol; o->len = e[3]; return e[3] <= NPU_EW_MAX_BUF; }
+  if (row) { o->mode = kNpuEwRow; o->len = rows; return rows <= NPU_EW_MAX_BUF; }
+  return false;
+}
+
+bool PlanNpuEw(const Walk& w, const int8_t* d1, const int8_t* d2, EwPlan* ep) {
+  const bool row0 = w.rows2 != w.ext[2];
+  if (row0 && w.ext[0] * w.ext[1] != 1) return false;  // rows not contiguous
+  const int rows = w.ext[0] * w.ext[1] * w.rows2;
+  ep->cols = w.ext[3];
+  ep->n = rows * ep->cols;
+  if (ep->n < kNpuEwMinElems || (ep->n & 3)) return false;
+  return EwOperand(w, w.st1, d1, ep->n, rows, &ep->a) &&
+         EwOperand(w, w.st2, d2, ep->n, rows, &ep->b);
+}
+
 // ---------------------------------------------------------------------------
 // ADD / SUB / SQUARED_DIFFERENCE share the per-input rescale
 //   scaled_k(x) = MBQMSmallerThanOneExp((offset_k + x) << left_shift, mult_k, shift_k)
@@ -554,6 +610,30 @@ bool AddLike(const ArithmeticParams& p, const RuntimeShape& s1,
                     p.input2_shift),
         p);
   };
+  {
+    EwPlan ep;
+    Requant chk;
+    if (PlanNpuEw(w, d1, d2, &ep) &&
+        Requant::FromSmallerThanOne(p.output_multiplier, p.output_shift, &chk)) {
+      int32_t tab[512];
+      for (int v = -128; v < 128; ++v) {
+        tab[v + 128] = ScaledInput((int8_t)v, p.input1_offset, p.left_shift,
+                                   p.input1_multiplier, p.input1_shift);
+        tab[256 + v + 128] = ScaledInput((int8_t)v, p.input2_offset, p.left_shift,
+                                         p.input2_multiplier, p.input2_shift);
+      }
+      const int op = K == AddKind::kAdd ? kNpuEwAdd
+                     : K == AddKind::kSub ? kNpuEwSub : kNpuEwSqDiff;
+      if (npu_ew_int8(op, ep.a, ep.b, ep.cols, out, ep.n, tab,
+                      p.output_multiplier, p.output_shift, p.output_offset,
+                      p.quantized_activation_min, p.quantized_activation_max)) {
+#if FAST_OPS_SELFTEST
+        ++g_path_npu;
+#endif
+        return true;
+      }
+    }
+  }
   if (TryScalar(w, s1, d1, s2, d2, flat, out, direct)) return true;
 
   if (flat < kTableMinElems) {
@@ -692,6 +772,26 @@ static bool MulInt8Impl(const ArithmeticParams& p, const RuntimeShape& s1,
     return static_cast<int8_t>(
         Clamp(r, p.quantized_activation_min, p.quantized_activation_max));
   };
+  {
+    EwPlan ep;
+    Requant chk;
+    if (PlanNpuEw(w, d1, d2, &ep) &&
+        Requant::FromShift(p.output_multiplier, p.output_shift, &chk)) {
+      int32_t tab[512];
+      for (int v = -128; v < 128; ++v) {
+        tab[v + 128] = p.input1_offset + v;
+        tab[256 + v + 128] = p.input2_offset + v;
+      }
+      if (npu_ew_int8(kNpuEwMul, ep.a, ep.b, ep.cols, out, ep.n, tab,
+                      p.output_multiplier, p.output_shift, p.output_offset,
+                      p.quantized_activation_min, p.quantized_activation_max)) {
+#if FAST_OPS_SELFTEST
+        ++g_path_npu;
+#endif
+        return true;
+      }
+    }
+  }
   if (TryScalar(w, s1, d1, s2, d2, flat, out, f)) return true;
   Requant rq;
   if (!Requant::FromShift(p.output_multiplier, p.output_shift, &rq)) {
@@ -831,6 +931,7 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
   // Entries with input_diff < diff_min are 0: they add nothing to the sum and
   // give unsat_output = 0, i.e. an output of -128, exactly like the
   // reference's "else" branch.
+  uint64_t sm_t0 = SM_T();
   int32_t exp_raw[256];
   int32_t acc[256];
   for (int d = 0; d < 256; ++d) {
@@ -848,15 +949,52 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
     }
   }
 
+  uint64_t sm_t1 = SM_T(), sm_rows = 0, sm_out = 0;
+  // [CLS] skipping: only index 0 of the second-to-last axis is consumed.
+  const int row_period = (cls_skip::Row0Only() && trailing_dim >= 1)
+                             ? in_shape.Dims(trailing_dim - 1)
+                             : 1;
+#if !defined(NPU_SM_DISABLE)
+  // NPU softmax row engine: max / sum and the output stage in hardware, the
+  // reciprocal (GetReciprocal) on the CPU, per row.
+  if (depth >= 1 && depth <= NPU_SM_MAX_D && outer_size > 0) {
+    npu_sm_begin(acc, exp_raw, in, outer_size * depth, out, outer_size * depth);
+    for (int i = 0; i < outer_size; ++i) {
+      if (row_period > 1 && i % row_period != 0) continue;
+      const int8_t* x = in + i * depth;
+      int8_t* y = out + i * depth;
+      const int32_t sum_raw = static_cast<int32_t>(npu_sm_stats(x, depth));
+      int num_bits_over_unit;
+      const int32_t sc = tflite::GetReciprocal(sum_raw, kAccumulationIntegerBits,
+                                               &num_bits_over_unit);
+      const int out_shift = num_bits_over_unit + 31 - 8;
+      if (sc >= 0 && out_shift >= 0 && out_shift <= 31) {
+        npu_sm_out(y, sc, out_shift);
+        continue;
+      }
+      // Not the hardware's (non-negative) case: this row on the CPU.
+      int32_t max_in_row = std::numeric_limits<int8_t>::min();
+      for (int c = 0; c < depth; ++c) max_in_row = std::max<int32_t>(max_in_row, x[c]);
+      const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(sc);
+      for (int c = 0; c < depth; ++c) {
+        const FixedPoint0 e = FixedPoint0::FromRaw(exp_raw[max_in_row - x[c]]);
+        const int32_t unsat =
+            gemmlowp::RoundingDivideByPOT((shifted_scale * e).raw(), out_shift);
+        y[c] = static_cast<int8_t>(Clamp(unsat - 128, -128, 127));
+      }
+      npu_sm_cpu_row_done(y, depth);
+    }
+#if NPU_OP_PROFILE
+    g_softmax_prof[1] += SM_T() - sm_t1;
+#endif
+    return true;
+  }
+#endif
   uint32_t stamp[256];
   int8_t memo[256];
   uint32_t stamp_id = 0;
   for (int d = 0; d < 256; ++d) stamp[d] = 0;
 
-  // [CLS] skipping: only index 0 of the second-to-last axis is consumed.
-  const int row_period = (cls_skip::Row0Only() && trailing_dim >= 1)
-                             ? in_shape.Dims(trailing_dim - 1)
-                             : 1;
   for (int i = 0; i < outer_size; ++i) {
     if (row_period > 1 && i % row_period != 0) continue;
     const int8_t* x = in + i * depth;
@@ -872,6 +1010,7 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
     const FixedPoint0 shifted_scale = FixedPoint0::FromRaw(tflite::GetReciprocal(
         sum_of_exps.raw(), kAccumulationIntegerBits, &num_bits_over_unit));
     const int out_shift = num_bits_over_unit + 31 - 8;
+    uint64_t sm_r = SM_T();
     if (shifted_scale.raw() >= 0 && out_shift >= 0 && out_shift <= 31) {
       // (shifted_scale * e).raw() is SaturatingRoundingDoublingHighMul and
       // both operands are >= 0, so Srdhm() is exact; RoundingDivideByPOT is
@@ -894,6 +1033,7 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
         }
         y[c] = memo[d];
       }
+      sm_out += SM_T() - sm_r;
       continue;
     }
     for (int c = 0; c < depth; ++c) {
@@ -903,6 +1043,13 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
       y[c] = static_cast<int8_t>(Clamp(unsat - 128, -128, 127));
     }
   }
+#if NPU_OP_PROFILE
+  const uint64_t sm_t2 = SM_T();
+  g_softmax_prof[0] += sm_t1 - sm_t0;
+  g_softmax_prof[1] += (sm_t2 - sm_t1) - sm_out;
+  g_softmax_prof[2] += sm_out;
+#endif
+  (void)sm_t0; (void)sm_t1; (void)sm_rows; (void)sm_out;
   return true;
 }
 
@@ -1004,8 +1151,8 @@ inline int8_t SquaredDifferenceRef(int8_t x, int8_t y,
 }
 }  // namespace
 uint32_t SelfTestCount() {
-  fprintf(stderr, "paths: row-lut=%u col-lut=%u step=%u plain=%u\n", g_path_row,
-          g_path_col, g_path_step, g_path_plain);
+  fprintf(stderr, "paths: npu-ew=%u row-lut=%u col-lut=%u step=%u plain=%u\n",
+          g_path_npu, g_path_row, g_path_col, g_path_step, g_path_plain);
   return g_checked;
 }
 #endif
@@ -1152,6 +1299,15 @@ bool SoftmaxInt8(const tflite::SoftmaxParams& p, const RuntimeShape& in_shape,
 
 // ---------------------------------------------------------------------------
 void CopyBytes(void* dst, const void* src, uint32_t n) {
+#if !defined(NPU_EW_COPY_DISABLE)
+  // Large aligned copies (RESHAPE: 64 KB) on the element-wise engine: about
+  // 2x fewer cycles than the CPU's cache line fills and write-backs.
+  const uintptr_t da = reinterpret_cast<uintptr_t>(dst), sa = reinterpret_cast<uintptr_t>(src);
+  if (n >= 4096 && (n & 3) == 0 && n <= 0xFFFFFF && (da + n <= sa || sa + n <= da) &&
+      npu_ew_copy(static_cast<int8_t*>(dst), static_cast<const int8_t*>(src),
+                  static_cast<int>(n)))
+    return;
+#endif
   uint8_t* d = static_cast<uint8_t*>(dst);
   const uint8_t* s = static_cast<const uint8_t*>(src);
   if (((reinterpret_cast<uintptr_t>(d) | reinterpret_cast<uintptr_t>(s)) & 3) == 0) {

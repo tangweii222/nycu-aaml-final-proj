@@ -7,10 +7,10 @@
 // which is exactly TFLM's per-tensor int8 FullyConnected (A = input,
 // B = filter) and int8 BatchMatMul (A = rows of the output, B = columns).
 //
-// The driver pads / copies operands into word-aligned scratch buffers when the
-// hardware alignment rules (see NPU.v header) are not met, and falls back to
-// returning false when a shape is outside what the hardware supports, so the
-// caller can run the reference loop instead.
+// The engine takes operands in place at any byte alignment (see NPU.v
+// header); the driver only copies B when N % TN != 0 would make the engine
+// read more than 4 KiB past it, and returns false when a shape is outside
+// what the hardware supports, so the caller can run the reference loop.
 #ifndef PLATFORM_SW_PROJECT_NPU_GEMM_H_
 #define PLATFORM_SW_PROJECT_NPU_GEMM_H_
 
@@ -30,7 +30,7 @@
 #define NPU_REG_A      0  // rs1 = A base addr,  rs2 = lda (bytes)
 #define NPU_REG_B      1  // rs1 = B base addr,  rs2 = ldb (bytes)
 #define NPU_REG_C      2  // rs1 = C base addr,  rs2 = ldc (bytes)
-#define NPU_REG_DIM    3  // rs1 = M | (N << 16), rs2 = K
+#define NPU_REG_DIM    3  // rs1 = M | (N_tiles << 16), rs2 = K | (N << 16)
 #define NPU_REG_OFF    4  // rs1 = a_off[15:0] | b_off[31:16] (int16 each)
                           // rs2 = out_off[15:0] | act_min[23:16] | act_max[31:24]
 #define NPU_REG_QUANT  5  // rs1 = output multiplier, rs2 = shift (signed)
@@ -48,6 +48,8 @@ struct NpuGemmStats {
   uint32_t calls;
   uint32_t fallbacks;
   uint64_t macs;
+  // NPU_OP_PROFILE builds only: cycles spent per phase.
+  uint64_t t_copy_in, t_cache, t_run, t_copy_out;
 };
 extern NpuGemmStats g_npu_gemm_stats;
 
