@@ -66,7 +66,7 @@ void OpProfiler::Print() const {
          (unsigned)g_npu_sm_stats.rows, (unsigned)g_npu_sm_stats.cpu_rows);
   printf("NPU EW calls=%u rejects=%u elems=%lu\n", (unsigned)g_npu_ew_stats.calls,
          (unsigned)g_npu_ew_stats.rejects, (unsigned long)g_npu_ew_stats.elems);
-  printf("NPU CP ops=%u runs=%u rejects=%u KiB=%u\n", (unsigned)g_npu_cp_stats.ops,
-         (unsigned)g_npu_cp_stats.runs, (unsigned)g_npu_cp_stats.rejects,
-         (unsigned)g_npu_cp_stats.kbytes);
+  printf("NPU CP ops=%u runs=%u sum_runs=%u rejects=%u KiB=%u\n", (unsigned)g_npu_cp_stats.ops,
+         (unsigned)g_npu_cp_stats.runs, (unsigned)g_npu_cp_stats.sum_runs,
+         (unsigned)g_npu_cp_stats.rejects, (unsigned)g_npu_cp_stats.kbytes);
 }

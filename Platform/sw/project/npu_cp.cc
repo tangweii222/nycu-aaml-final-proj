@@ -4,7 +4,7 @@
 
 #include "cfu.h"
 
-NpuCpStats g_npu_cp_stats = {0, 0, 0, 0};
+NpuCpStats g_npu_cp_stats = {0, 0, 0, 0, 0};
 
 namespace {
 
@@ -101,5 +101,26 @@ bool npu_cp_copy(void* dst, const void* src, uint32_t n) {
   npu_cp_cache(src, n, dst, n);
   npu_cp_run(dst, src, n, 1, n, n);
   g_npu_cp_stats.kbytes += n >> 10;
+  return true;
+}
+
+bool npu_cp_rowsum(const int8_t* src, uint32_t len, uint32_t rows, uint32_t pitch,
+                   int32_t* sums) {
+  if (len < 4 || len > NPU_CP_MAX_LEN || rows < 1 || rows > NPU_CP_MAX_ROWS) return false;
+  if (!mul4((uintptr_t)src) || !mul4(len) || !mul4(pitch) || !mul4((uintptr_t)sums))
+    return false;
+  if (rows > 1 && pitch < len) return false;
+  const uint32_t src_bytes = pitch * (rows - 1) + len;
+  const uint64_t s0 = (uintptr_t)src, s1 = s0 + src_bytes;
+  const uint64_t d0 = (uintptr_t)sums, d1 = d0 + 4ull * rows;
+  if (!(s1 <= d0 || d1 <= s0)) return false;
+  npu_cp_cache(src, src_bytes, sums, 4 * rows);
+  // Rows stay rows here (no merging): each one is a separate sum.
+  cfu_raw_op(NPU_FUNCT3_CP, 0, (uintptr_t)src, (uintptr_t)sums);
+  cfu_raw_op(NPU_FUNCT3_CP, 1, (uintptr_t)len, (uintptr_t)rows);
+  cfu_raw_op(NPU_FUNCT3_CP, 2, (uintptr_t)(4 * rows), 1);
+  cfu_raw_op(NPU_FUNCT3_CP, 3, (uintptr_t)pitch, (uintptr_t)(4 * rows));
+  cfu_raw_op(NPU_FUNCT3_CP, 6, 0, cache_sync_token());
+  g_npu_cp_stats.sum_runs++;
   return true;
 }

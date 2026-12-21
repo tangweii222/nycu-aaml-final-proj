@@ -132,6 +132,34 @@ void cp_run() {
   g_cp_bytes += stream.size();
 }
 
+// RUN_SUM: each read row -> one int32 (sum of its signed bytes), the rr words
+// are the write stream. Same address rules as RUN.
+uint64_t g_cp_sum_runs = 0;
+void cp_sum_run() {
+  if ((cp.src | cp.dst | cp.lr | cp.lw | cp.pr | cp.pw) & 3)
+    cp_die("RUN_SUM: not a multiple of 4");
+  if (cp.lr < 4 || cp.lw < 4 || cp.lr >= (1u << 24) || cp.lw >= (1u << 24)) cp_die("RUN_SUM: length");
+  if (cp.rr < 1 || cp.rw < 1 || cp.rr > 0xFFFF || cp.rw > 0xFFFF) cp_die("RUN_SUM: rows");
+  if ((uint64_t)cp.lw * cp.rw != 4ull * cp.rr) cp_die("RUN_SUM: write total != 4 * rows");
+  const uint64_t s1 = cp.src + (uint64_t)cp.pr * (cp.rr - 1) + cp.lr;
+  const uint64_t d1 = cp.dst + (uint64_t)cp.pw * (cp.rw - 1) + cp.lw;
+  if (!(s1 <= cp.dst || d1 <= cp.src)) cp_die("RUN_SUM: source and destination overlap");
+  std::vector<int32_t> sums(cp.rr);
+  for (uint32_t i = 0; i < cp.rr; ++i) {
+    const int8_t* p = (const int8_t*)(cp.src + (uintptr_t)i * cp.pr);
+    int32_t t = 0;
+    for (uint32_t b = 0; b < cp.lr; ++b) t += p[b];
+    sums[i] = t;
+  }
+  const uint8_t* st = (const uint8_t*)sums.data();
+  size_t k = 0;
+  for (uint32_t j = 0; j < cp.rw; ++j) {
+    memcpy((int8_t*)(cp.dst + (uintptr_t)j * cp.pw), st + k, cp.lw);
+    k += cp.lw;
+  }
+  g_cp_sum_runs++;
+}
+
 // ---- softmax row engine (funct3 = NPU_FUNCT3_SM), same rules as NPU_SM ----
 struct SmState {
   int32_t tab[512];        // acc | exp, snapshot taken by command 0
@@ -214,6 +242,7 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
       case 1: cp.lr = (uint32_t)rs1; cp.rr = (uint32_t)rs2; break;
       case 2: cp.lw = (uint32_t)rs1; cp.rw = (uint32_t)rs2; break;
       case 3: cp.pr = (uint32_t)rs1; cp.pw = (uint32_t)rs2; break;
+      case 6: cp_sum_run(); break;
       case 7: cp_run(); break;
       default: break;
     }
@@ -247,6 +276,7 @@ extern "C" void npu_model_report() {
          (unsigned long long)g_runs, g_macs / 1e6, g_npu_gemm_stats.fallbacks);
   printf("NPU model: %llu CP runs, %.1f MB copied; driver rejects=%u\n",
          (unsigned long long)g_cp_runs, g_cp_bytes / 1e6, g_npu_cp_stats.rejects);
+  printf("NPU model: %llu CP RUN_SUM runs\n", (unsigned long long)g_cp_sum_runs);
   printf("NPU model: %llu EW runs, %.1f M elements; driver rejects=%u\n",
          (unsigned long long)g_ew_runs, g_ew_elems / 1e6, g_npu_ew_stats.rejects);
   printf("NPU model: %llu SM rows (%u ops, %u CPU-fallback rows)\n", (unsigned long long)g_sm_rows,

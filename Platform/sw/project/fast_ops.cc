@@ -873,6 +873,11 @@ inline int32_t RowSum(const int8_t* x, int n) {
   return sum;
 }
 
+#if !defined(NPU_CP_DISABLE)
+// Row sums from the copy engine's RUN_SUM mode, read back from DDR.
+alignas(32) static int32_t s_mean_sums[1024];
+#endif
+
 static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
               const int* axis, int num_axis, int8_t* out, bool quantized,
               int32_t in_zp, float in_scale, int32_t out_zp, float out_scale) {
@@ -891,10 +896,7 @@ static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
   // [CLS] skipping: only index 0 of the second-to-last axis is consumed.
   const int row_period =
       (cls_skip::Row0Only() && in_ndims >= 2) ? in_dims[in_ndims - 2] : 1;
-  for (int r = 0; r < rows; ++r) {
-    if (row_period > 1 && r % row_period != 0) continue;
-    const int8_t* x = in + r * depth;
-    const int32_t sum = RowSum(x, depth);
+  auto finish = [&](int r, int32_t sum) {
     if (!quantized) {
       out[r] = static_cast<int8_t>(sum / static_cast<int32_t>(depth));
     } else {
@@ -907,6 +909,27 @@ static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
           result, static_cast<float>(std::numeric_limits<int8_t>::min()));
       out[r] = static_cast<int8_t>(result);
     }
+  };
+#if !defined(NPU_CP_DISABLE)
+  // Row sums on the NPU (RUN_SUM): the rows that are needed, every
+  // row_period-th one, are rows of depth bytes at pitch depth * row_period.
+  {
+    const int step = row_period > 1 ? row_period : 1;
+    const int nrows = (rows + step - 1) / step;
+    bool ok = true;
+    for (int k0 = 0; k0 < nrows && ok; k0 += 1024) {
+      const int n = nrows - k0 < 1024 ? nrows - k0 : 1024;
+      ok = npu_cp_rowsum(in + static_cast<size_t>(k0) * step * depth, depth, n,
+                         static_cast<uint32_t>(step * depth), s_mean_sums);
+      if (ok)
+        for (int k = 0; k < n; ++k) finish((k0 + k) * step, s_mean_sums[k]);
+    }
+    if (ok) return true;   // a refused chunk: the CPU loop below redoes every row
+  }
+#endif
+  for (int r = 0; r < rows; ++r) {
+    if (row_period > 1 && r % row_period != 0) continue;
+    finish(r, RowSum(in + r * depth, depth));
   }
   return true;
 }

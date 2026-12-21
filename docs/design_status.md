@@ -21,6 +21,7 @@
 | Day 4（續）：NPU 加入 strided copy engine（TRANSPOSE、RESHAPE） | ✅ | board **5/5 PASS**；5 筆 **509.4 M cycles、7.84 s**（−14.2%）；TRANSPOSE 74.5 M → 10.5 M、RESHAPE 29.0 M → 10.0 M；Vivado **WNS +0.175 ns、WHS +0.014 ns**，見 §3.4、§6.5 |
 | Day 5：時脈 65 → **70 MHz**（CPU / NPU timing 修正） | ✅ | board **5/5 PASS**；5 筆 **512.2 M cycles、7.316 s**（−6.7%；cycles +0.55%）；Vivado **WNS +0.019 ns、WHS +0.016 ns**，見 §3.5、§6.6 |
 | Day 5：Attention 等價簡化（常數 scale 的層跳過 Q/K/QKᵀ，P、PV、FC_O 只算一列） | ✅ | board **5/5 PASS**；5 筆 **434.2 M cycles、6.202 s @70 MHz**（−15.2%）；只改軟體，見 §3.6、§6.7 |
+| Day 5（續）：MEAN 的 row sum 上 NPU（copy engine 的 RUN_SUM 模式） | ✅ | board **5/5 PASS**；5 筆 **472.3 M cycles、6.746 s @70 MHz**（−7.8%）；Vivado **WNS +0.023 ns、WHS +0.006 ns**，見 §3.7、§6.8 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -128,6 +129,15 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **檔案**：`Platform/sw/project/cls_skip.{h,cc}`；`fully_connected.cc`、`reshape.cc`、`tflm_patches/.../{batch_matmul,transpose}.cc` 各加 skip 判斷；FC 加 row 0 broadcast。
 * **驗證**（host）：公開 5 筆 logits 與每筆 30 個完整 hidden state（residual / LayerNorm 的 ADD 輸出，125×512）在 `--no-attn` 與預設之間逐 byte 相同；隨機 token、mask 長度 1、2、7、63、124、125 共 8 組也全部相同（`AAML_RAND=L:seed bert_host --dump 0`）。GEMM 885 → 585 次、14,665 M → 12,463 M MAC（M = 1 仍佔滿 4 列的 PE tile）。
 * ⚠️ **順帶修正的平台 bug**：`runtime/crt0.s` 只清 `[__bss_start, __bss_end)`，之後的 `.sbss`（我們的 4-byte 全域變數，以及 newlib 的 `__malloc_top_pad`、`__malloc_max_*`、`errno`）保留 DDR 殘值。`__malloc_top_pad` 是垃圾時 malloc 失敗，`printf("%f")` 印出亂碼（PASS 判斷不受影響）。是否發生取決於連結版面與 DDR 內容；這次 .bss 變大後在板上出現。修正：`Platform/sw/main.cc` 的 `main()` 一開始把 `[__bss_end, _end)` 清零。
+
+### 3.7 Day 5（續）：MEAN 的 row sum（`NPU_CP` 的 RUN_SUM，funct7 = 6）
+
+* **用途**：LayerNorm 的兩個 MEAN（每筆 34 次，每次 125 rows × 512 bytes；最後一層 [CLS] 只算 row 0）。之前 CPU 每次約 500 K cycles，大部分是從 DDR 讀 64 KB 的 cache miss（輸入是 NPU 剛寫回 DDR 的）。
+* **硬體**：RUN_SUM 和 RUN 用同一組設定（funct7 0–3）與同一個 reader，差別只在 R 資料：每個 beat 的 4 個 signed byte 先 register，再加總累加；一個 row 的最後一個 word 進來時，把 int32 sum 推進 FIFO，writer 用原本的 posted write 寫回。FIFO 空間的保留改成「每個 row 的最後一個 burst 保留 1 word」，所以 row 數不受 FIFO 深度限制。funct7 = 7 仍是一般 copy，start 時依 funct7 決定模式。
+* **軟體**：`npu_cp_rowsum()`（`npu_cp.{h,cc}`）；`fast_ops::MeanInt8Impl` 先用它算所有需要的 row（[CLS] 時用 pitch = depth × row_period 只讀 row 0），sums 寫在 `.bss` 的 `s_mean_sums[1024]`，CPU 再做和 TFLM 相同的 float finalize。不符合規則（未 4-byte 對齊）時整個 op 回到 CPU 版本。
+* **先試過、但被捨棄的純軟體做法**：用 softmax engine 算 `Σ acc[max − x]`（`acc[d] = d`），每個 row 跑兩次 stats 來解出 max。結果正確，但每次 stats 每元素要 2 cycles 以上，板上反而變慢（512.2 M → 526.4 M）。
+* **RTL sim**：125×512 的 RUN_SUM 16.1 K cycles（3.98 B/cycle，0% stall）；200 個隨機 RUN_SUM（最多 1,200 rows，每次之後接一個一般 copy 確認模式有切回）× 5 組 seed / latency（含 `NPU_MAXR/MAXW = 2`），全部 PASS、0 protocol error。
+* **成本**：SoC LUT 37,317（58.9%）；WNS +0.023 ns、WHS +0.006 ns @70 MHz。
 
 ## 4. 驗證
 
@@ -310,13 +320,18 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 
 * 正式 build：**5/5 PASS，434,181,753 cycles，6.202 s**；每筆 86.8–87.0 M（之前 102.4 M）。輸出值與 golden 一致。
 
+### 6.8 Day 5（續）：MEAN 上 NPU（board，70 MHz）
+
+* 正式 build：**5/5 PASS，472,262,065 cycles，6.746 s @70 MHz**；每筆 94.42–94.55 M（之前 102.4–102.5 M）。
+* 每筆少約 8 M cycles，也就是每次 MEAN 少約 235 K（原本約 500 K）。剩下的主要是 CPU 的 float finalize（125 rows）與 64 KB 的 cache clean。
+
 ## 7. 下一步優化（供分工討論）
 
 Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
 
 | 方向 | 預期效益 | 難度 | 依據 |
 |---|---|---|---|
-| **MEAN**（LayerNorm 的 row 平均，Day 4 profile 83.8 M，16.4%）：做成 EW 的 row reduction 模式，或先檢查 CPU 版本 | 最多約 80 M | 中 | §6.5 |
+| ~~**MEAN**（LayerNorm 的 row 平均）~~ | Day 5 完成：每筆約 −8 M（512.2 M → 472.3 M） | — | §3.7、§6.8 |
 | **BMM 內的 V 轉置**（PV 的 `adj_y = 0`，CPU 上約 36 M）：`TransposeLast2Int8` 改成 4×4 word 區塊轉置 | 約 20–25 M | 低 | §6.4 |
 | ~~attention 的 TRANSPOSE / RESHAPE 改 NPU strided copy~~ | Day 4 完成：103.5 M → 20.5 M | — | §3.4、§6.5 |
 | EW engine 把讀 / 算 / 寫重疊（chunk 雙緩衝）、一次處理一個 word | ADD/MUL/SUB/SQDIFF 合計約 25%（628 M 版本）；EW 相關 op（含 RESHAPE）板上 185.9 M cycles / 57.0 M 元素 ≈ 3.3 cycles/元素（含 driver 與建表），RTL sim 約 1.7 | 中 | §6.3 |
@@ -327,7 +342,7 @@ Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完�
 
 ## 8. 修改的檔案（README 要給助教看）
 
-* `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`），並加上 strided copy engine `NPU_CP`（funct3 = 6）。
+* `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`），並加上 strided copy engine `NPU_CP`（funct3 = 6）；Day 5 `NPU_CP` 加 RUN_SUM（funct7 = 6，MEAN 的 row sum）。
 * CPU（Day 5，timing）：`Platform/hw/srcs/sources_1/imports/CPU.v`（本地 reset）、`MEM.v`（dcache 位址選擇改由 register `own_q` 決定）、`Backend_top.v`（`jalr` 預測目標不經 adder）；`Platform/sw/app/platform_config.h`：`PLATFORM_CLOCK_HZ` = 70 MHz。
 * `tflite-micro/.../reference/fully_connected.h`：新增 `FullyConnectedInt8Npu`，**必改**。
 * `tflite-micro/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。

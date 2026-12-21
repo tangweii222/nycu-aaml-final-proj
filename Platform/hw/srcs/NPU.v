@@ -270,7 +270,7 @@ module NPU #(
                 end else if (funct3_i[2:0] == FUNCT3_SM) begin
                     sm_running <= 1'b1;                              // every SM command
                 end else if (funct3_i[2:0] == FUNCT3_CP) begin
-                    if (funct7_i[2:0] == 3'd7) cp_running <= 1'b1;   // RUN
+                    if (funct7_i[2:1] == 2'b11) cp_running <= 1'b1;  // RUN (7) / RUN_SUM (6)
                     else NPU_done <= 1'b1;                           // config write
                 end else if (funct3_i[2:0] == 3'd0) begin
                     // template example op kept for platform tests
@@ -1002,9 +1002,9 @@ module NPU #(
     wire        c_arvalid, c_rready, c_awvalid, c_wlast, c_wvalid;
     NPU_CP u_cp (
         .clk(clk), .rst_n(rst_n_l),
-        .cfg_we(cp_cmd && funct7_i[2:0] != 3'd7), .cfg_sel(funct7_i[2:0]),
+        .cfg_we(cp_cmd && funct7_i[2:1] != 2'b11), .cfg_sel(funct7_i[2:0]),
         .cfg_rs1(rs1_i), .cfg_rs2(rs2_i),
-        .start(cp_cmd && funct7_i[2:0] == 3'd7), .done(cp_done),
+        .start(cp_cmd && funct7_i[2:1] == 2'b11), .done(cp_done),
         .araddr(c_araddr), .arlen(c_arlen), .arvalid(c_arvalid), .arready(M_AXI_ARREADY),
         .rdata(M_AXI_RDATA), .rvalid(M_AXI_RVALID), .rready(c_rready),
         .awaddr(c_awaddr), .awlen(c_awlen), .awvalid(c_awvalid), .awready(M_AXI_AWREADY),
@@ -1843,6 +1843,14 @@ module NPU_CP (
     reg [31:0] c_src, c_dst, c_rp, c_wp;
     reg [21:0] c_rlen, c_wlen;    // row lengths in words
     reg [15:0] c_rrows, c_wrows;
+    // RUN_SUM (cfg_sel 6 at start): every read row becomes ONE int32 word, the
+    // sum of its signed bytes; the writer stores those words (MEAN's row sums).
+    // RUN (cfg_sel 7) is the plain copy.
+    reg        c_sum;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) c_sum <= 1'b0;
+        else if (start) c_sum <= (cfg_sel == 3'd6);
+    end
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             c_src <= 0; c_dst <= 0; c_rp <= 0; c_wp <= 0;
@@ -1865,12 +1873,42 @@ module NPU_CP (
     reg [8:0]  cnt;               // words in the FIFO
     reg [8:0]  used;              // words in the FIFO + reserved by issued reads
     reg [6:0]  r_blen, w_blen;
+    wire [6:0] r_res;             // FIFO words the AR being issued will produce
     wire r_hs  = running && rvalid;          // RREADY is always high
     wire w_hs  = wvalid && wready;
     wire ar_hs = arvalid && arready;
     assign rready = 1'b1;
     assign wdata  = fifo[frp];
-    always @(posedge clk) if (r_hs) fifo[fwp] <= rdata;
+
+    // ---- row-sum path (RUN_SUM): beat -> register -> accumulate ----
+    // s_left counts the data words left in the current row on the R side
+    // (beats arrive in AR order, rows are whole numbers of words).
+    reg        s_v, s_last;
+    reg [31:0] s_data;
+    reg [21:0] s_left;
+    reg [31:0] s_acc;
+    wire signed [9:0] s_q = $signed(s_data[7:0]) + $signed(s_data[15:8]) +
+                            $signed(s_data[23:16]) + $signed(s_data[31:24]);
+    wire [31:0] s_tot = s_acc + {{22{s_q[9]}}, s_q};
+    wire        s_push = s_v && s_last;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            s_v <= 1'b0; s_last <= 1'b0; s_data <= 0; s_left <= 0; s_acc <= 0;
+        end else if (start) begin
+            s_v <= 1'b0; s_last <= 1'b0; s_left <= c_rlen; s_acc <= 0;
+        end else begin
+            s_v <= r_hs && c_sum;
+            if (r_hs && c_sum) begin
+                s_data <= rdata;
+                s_last <= (s_left == 22'd1);
+                s_left <= (s_left == 22'd1) ? c_rlen : s_left - 1'b1;
+            end
+            if (s_v) s_acc <= s_last ? 32'd0 : s_tot;
+        end
+    end
+    wire        f_we = c_sum ? s_push : r_hs;
+    wire [31:0] f_wd = c_sum ? s_tot  : rdata;
+    always @(posedge clk) if (f_we) fifo[fwp] <= f_wd;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -1878,10 +1916,10 @@ module NPU_CP (
         end else if (start) begin
             fwp <= 0; frp <= 0; cnt <= 0; used <= 0;
         end else begin
-            if (r_hs) fwp <= fwp + 1'b1;
+            if (f_we) fwp <= fwp + 1'b1;
             if (w_hs) frp <= frp + 1'b1;
-            cnt  <= cnt + {8'd0, r_hs} - {8'd0, w_hs};
-            used <= used + (ar_hs ? {2'd0, r_blen} : 9'd0) - {8'd0, w_hs};
+            cnt  <= cnt + {8'd0, f_we} - {8'd0, w_hs};
+            used <= used + (ar_hs ? {2'd0, r_res} : 9'd0) - {8'd0, w_hs};
         end
     end
 
@@ -1894,7 +1932,9 @@ module NPU_CP (
     wire [10:0] r_to4k = (r_addr[11:2] == 10'd0) ? 11'd1024 : {1'b0, (10'd0 - r_addr[11:2])};
     wire [6:0]  r_cap  = (r_to4k < 11'd64) ? r_to4k[6:0] : 7'd64;
     wire [6:0]  r_bw   = (r_left < {15'd0, r_cap}) ? r_left[6:0] : r_cap;
-    wire [9:0]  r_need = {1'b0, used} + {3'd0, r_blen};
+    wire        r_rowend = (r_left == {15'd0, r_blen});   // this burst ends a row
+    assign      r_res  = c_sum ? {6'd0, r_rowend} : r_blen;
+    wire [9:0]  r_need = {1'b0, used} + {3'd0, r_res};
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             rs <= RS_IDLE; r_row <= 0; r_addr <= 0; r_left <= 0; r_rows <= 0; r_blen <= 0;

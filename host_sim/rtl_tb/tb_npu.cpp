@@ -300,6 +300,55 @@ static bool run_cp_random(int t) {
   char nm[32]; snprintf(nm, sizeof nm, "cp random#%d", t);
   return cp_run(src, dst, 4 * lrw, rr, pr, 4 * lww, rw, pw, nm, false);
 }
+// RUN_SUM (funct7 6): rr rows of lr bytes at pitch pr from src -> rr int32 row
+// sums (signed bytes) written contiguously at dst.
+static bool cp_sum_run(uint32_t src, int lr, int rr, int pr, uint32_t dst, const char* name,
+                       bool verbose) {
+  std::vector<uint8_t> gold(mem);
+  for (int i = 0; i < rr; ++i) {
+    int32_t s = 0;
+    for (int b = 0; b < lr; ++b) s += (int8_t)mem[src - BASE + (uint32_t)i * pr + b];
+    memcpy(&gold[dst - BASE + 4u * i], &s, 4);
+  }
+  long e0 = errors;
+  op(6, 0, src, dst);
+  op(6, 1, lr, rr);
+  op(6, 2, 4 * rr, 1);
+  op(6, 3, pr, 4 * rr);
+  uint64_t a0 = n_ar, w0 = n_aw, t0 = cyc;
+  op(6, 6, 0, 0);
+  uint64_t dt = cyc - t0;
+  bool ok = (mem == gold) && errors == e0;
+  if (verbose)
+    printf("%s %-26s bytes=%d cycles=%llu (%.2f B/cyc) AR=%llu AW=%llu %s\n",
+           perf_mode ? "perf" : "  ", name, lr * rr, (unsigned long long)dt,
+           (double)lr * rr / dt, (unsigned long long)(n_ar - a0),
+           (unsigned long long)(n_aw - w0), ok ? "PASS" : "FAIL");
+  if (!ok && !verbose) {
+    size_t bad = 0;
+    while (bad < mem.size() && mem[bad] == gold[bad]) ++bad;
+    printf("  %s FAIL lr=%d rr=%d pr=%d src=%08x dst=%08x first diff at %08x\n", name, lr, rr,
+           pr, src, dst, (unsigned)(BASE + bad));
+  }
+  return ok;
+}
+static bool run_cp_sum_random(int t) {
+  int lrw, rr;
+  do {
+    lrw = 1 + rnd() % (rnd() % 4 == 0 ? 600 : 40);
+    rr = 1 + rnd() % (rnd() % 3 == 0 ? 1200 : 20);
+  } while (lrw * rr > 60000);
+  const int pr = 4 * (lrw + (rnd() % 3 ? (int)(rnd() % 40) : 0));
+  alloc_ptr = BASE + 0x10000 + 4 * (rnd() % 1024);
+  uint32_t src = alloc((uint32_t)pr * (rr - 1) + 4 * lrw, 4);
+  uint32_t dst = alloc(4 * rr + 64, 4) + 4 * (rnd() % 4);
+  for (uint32_t i = src - BASE; i < dst - BASE + 4 * rr + 64; ++i) mem[i] = rnd();
+  char nm[32]; snprintf(nm, sizeof nm, "cp sum random#%d", t);
+  bool ok = cp_sum_run(src, 4 * lrw, rr, pr, dst, nm, false);
+  // a plain copy right after must not be affected by the sum mode
+  ok &= run_cp_random(t + 100000);
+  return ok;
+}
 // BERT data movement: head split / merge of [125,8,64] and a 64000-byte RESHAPE
 static bool run_cp_bert(bool verbose) {
   bool ok = true;
@@ -314,6 +363,10 @@ static bool run_cp_bert(bool verbose) {
     ok &= cp_run(b + 8000 * h, a + 64 * h, 8000, 1, 8000, 64, 125, 512, "CP head merge (1 head)", verbose && h == 0);
   uint64_t t_merge = cyc - t0;
   ok &= cp_run(a, b, 64000, 1, 64000, 64000, 1, 64000, "CP reshape 64000", verbose);
+  // MEAN over the hidden axis: 125 rows x 512, and the [CLS]-only single row
+  uint32_t sums = alloc(512, 16);
+  ok &= cp_sum_run(a, 512, 125, 512, sums, "CP row sum 125x512", verbose);
+  ok &= cp_sum_run(a, 512, 1, 64000, sums, "CP row sum 1x512", verbose);
   if (verbose || perf_mode)
     printf("%s CP transpose 8 heads incl. config: split=%llu merge=%llu cycles\n",
            perf_mode ? "perf" : "  ", (unsigned long long)t_split, (unsigned long long)t_merge);
@@ -596,6 +649,10 @@ int main(int argc, char** argv) {
   int cp_pass = 0, cp_fail = 0;
   for (int t = 0; t < ncases; ++t) { if (run_cp_random(t)) cp_pass++; else cp_fail++; }
   printf("cp random cases: %d PASS, %d FAIL\n", cp_pass, cp_fail);
+  int cs_pass = 0, cs_fail = 0;
+  for (int t = 0; t < ncases; ++t) { if (run_cp_sum_random(t)) cs_pass++; else cs_fail++; }
+  printf("cp sum random cases (+ copy after): %d PASS, %d FAIL\n", cs_pass, cs_fail);
+  cp_pass += cs_pass; cp_fail += cs_fail;
   if (run_cp_bert(true)) cp_pass++; else cp_fail++;
   stall_pct = 0;
   if (run_cp_bert(true)) cp_pass++; else cp_fail++;
