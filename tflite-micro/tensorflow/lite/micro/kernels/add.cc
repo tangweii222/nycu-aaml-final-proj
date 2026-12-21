@@ -62,6 +62,10 @@ TfLiteStatus EvalAddQuantized(TfLiteContext* context, TfLiteNode* node,
                               const TfLiteEvalTensor* input2,
                               TfLiteEvalTensor* output) {
   cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
+#if defined(HOST_SIM)
+  cls_skip::DebugScope dbg(node->outputs->data[0], output->data.raw,
+                           tflite::micro::GetTensorShape(output).FlatSize());
+#endif
   tflite::ArithmeticParams op_params;
   op_params.left_shift = data->left_shift;
   op_params.input1_offset = data->input1_offset;

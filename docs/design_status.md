@@ -20,6 +20,7 @@
 | Day 4：GEMM writer 改成 posted writes（不等每段的 B response） | ✅ | board **5/5 PASS**；5 筆 **593.8 M cycles、9.13 s**（−5.5%）；BMM 每次 RUN 約 3 倍快；Vivado **WNS +0.255 ns、WHS +0.009 ns**，見 §3.3、§6.4 |
 | Day 4（續）：NPU 加入 strided copy engine（TRANSPOSE、RESHAPE） | ✅ | board **5/5 PASS**；5 筆 **509.4 M cycles、7.84 s**（−14.2%）；TRANSPOSE 74.5 M → 10.5 M、RESHAPE 29.0 M → 10.0 M；Vivado **WNS +0.175 ns、WHS +0.014 ns**，見 §3.4、§6.5 |
 | Day 5：時脈 65 → **70 MHz**（CPU / NPU timing 修正） | ✅ | board **5/5 PASS**；5 筆 **512.2 M cycles、7.316 s**（−6.7%；cycles +0.55%）；Vivado **WNS +0.019 ns、WHS +0.016 ns**，見 §3.5、§6.6 |
+| Day 5：Attention 等價簡化（常數 scale 的層跳過 Q/K/QKᵀ，P、PV、FC_O 只算一列） | ✅ | board **5/5 PASS**；5 筆 **434.2 M cycles、6.202 s @70 MHz**（−15.2%）；只改軟體，見 §3.6、§6.7 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -119,6 +120,14 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * ⚠️ **`MEM.v` 第一版的錯誤（已修正）**：第一版用 `slow_own`（slow path 的 dispatch 到 writeback）決定位址。LSU 的 `cbo.flush / clean / inval` 是**一直保持到 MMU 回應的 level**，MMU 又再 register 一次，所以 access 結束後的那一個 cycle，dcache 仍看得到 strobe；那時 `slow_own` 已經放掉，位址換成 EX/MEM 裡下一條指令的值，殘留的 strobe 就作用在不相干的 cache line 上。結果仍然正確（5/5 PASS），但幾乎每次 access 都 miss：**每筆 34.7 G cycles（約 340 倍）**。修正：`own_q` 的 D = `slow_own` 的下一個值 OR LSU 的 flush / inval / writeback level，正好涵蓋那一個 cycle，且位址 mux 前仍只有一個 register。那一個 cycle 不可能有 fast path 的 dispatch：下一個 mem op 會在 ID 等到 `mem_busy` 放掉，最快兩個 cycle 後才 dispatch。
 * 用 bisect 確認：只把 `MEM.v` 換回舊版（其餘修改都保留）時，板上 512.15 M cycles、5/5 PASS（該版 WNS −0.058 ns，只用來 bisect）。
 * **75 MHz 尚未達成**（WNS −0.887 ns，1,551 個 endpoint）：剩下 (1) WB forwarding → branch compare → RAS flush → inst buffer，(2) dcache tag compare → hit → `admit_stall` → inst queue CE。兩者都需要再加 CPU pipeline 級數。
+
+### 3.6 Day 5：Attention 等價簡化（助教核准 #1、#2）
+
+* **條件**（`cls_skip::Plan()`，不計時；不寫死層號、op index、測資或常數值）：找 `BMM(Q,Kᵀ) → MUL(scale) → ADD… → SOFTMAX → BMM(P,V) → TRANSPOSE/RESHAPE → FC_O`。用該 MUL 自己的量化參數與 TFLM int8 MUL 運算（`reference_integer_ops::MulElementwise`）把 256 種輸入全部算過，輸出全相同才啟用；其餘 ADD 輸入必須沿 query 軸 broadcast（mask 是 `[1,1,1,125]`）。成立時 SOFTMAX 的輸入每一列（每個 head）都相同。BERT-Medium 有 6 層成立（第 1、3、4、6、7、8 層）。
+* **執行期**：QKᵀ 和只供給它的 Q / K FC、RESHAPE、TRANSPOSE 跳過（每筆 42 個 op）；scale MUL、mask ADD、SOFTMAX、PV 每個 head 只算 row 0（沿用 [CLS] skip 的 row-0 路徑；MUL 讀到的 QKᵀ 是舊資料也沒關係，輸出與輸入無關）；FC_O 算 row 0 後複製到 125 列（第 8 層已被 [CLS] skip 限制，不複製），residual ADD 照常全算。
+* **檔案**：`Platform/sw/project/cls_skip.{h,cc}`；`fully_connected.cc`、`reshape.cc`、`tflm_patches/.../{batch_matmul,transpose}.cc` 各加 skip 判斷；FC 加 row 0 broadcast。
+* **驗證**（host）：公開 5 筆 logits 與每筆 30 個完整 hidden state（residual / LayerNorm 的 ADD 輸出，125×512）在 `--no-attn` 與預設之間逐 byte 相同；隨機 token、mask 長度 1、2、7、63、124、125 共 8 組也全部相同（`AAML_RAND=L:seed bert_host --dump 0`）。GEMM 885 → 585 次、14,665 M → 12,463 M MAC（M = 1 仍佔滿 4 列的 PE tile）。
+* ⚠️ **順帶修正的平台 bug**：`runtime/crt0.s` 只清 `[__bss_start, __bss_end)`，之後的 `.sbss`（我們的 4-byte 全域變數，以及 newlib 的 `__malloc_top_pad`、`__malloc_max_*`、`errno`）保留 DDR 殘值。`__malloc_top_pad` 是垃圾時 malloc 失敗，`printf("%f")` 印出亂碼（PASS 判斷不受影響）。是否發生取決於連結版面與 DDR 內容；這次 .bss 變大後在板上出現。修正：`Platform/sw/main.cc` 的 `main()` 一開始把 `[__bss_end, _end)` 清零。
 
 ## 4. 驗證
 
@@ -296,6 +305,10 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * 正式 build：**5/5 PASS，512,170,529 cycles，7.316 s @70 MHz**；每筆 102.4–102.5 M（65 MHz 版本每筆 101.8–102.0 M）。
 * Vivado：**WNS +0.019 ns、WHS +0.016 ns**，0 failing endpoints。
 * 第一版 `MEM.v`（§3.5 ⚠️）：WNS +0.153 ns，板上 5/5 PASS 但每筆 34.7 G / 52.1 G cycles，已捨棄。
+
+### 6.7 Day 5：Attention 等價簡化（board，70 MHz）
+
+* 正式 build：**5/5 PASS，434,181,753 cycles，6.202 s**；每筆 86.8–87.0 M（之前 102.4 M）。輸出值與 golden 一致。
 
 ## 7. 下一步優化（供分工討論）
 

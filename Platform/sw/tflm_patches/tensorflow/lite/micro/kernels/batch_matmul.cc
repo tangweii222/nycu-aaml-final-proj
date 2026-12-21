@@ -474,6 +474,8 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
+  // AAML: Q K^T of a constant-scale attention block is never read (cls_skip.h).
+  if (cls_skip::SkipNode()) return kTfLiteOk;
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;

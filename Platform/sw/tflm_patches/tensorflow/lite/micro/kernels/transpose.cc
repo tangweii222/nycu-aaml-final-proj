@@ -19,6 +19,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
+#include "cls_skip.h"  // AAML: constant-scale attention skip
 #include "fast_ops.h"  // AAML: fast int8 transpose
 #include "tensorflow/lite/micro/micro_log.h"
 
@@ -74,6 +75,9 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
+  // AAML: Q / K head split of a constant-scale attention block (cls_skip.h).
+  cls_skip::NodeScope cls_scope(node->outputs->data[0]);
+  if (cls_skip::SkipNode()) return kTfLiteOk;
   const TfLiteEvalTensor* perm_tensor =
       tflite::micro::GetEvalInput(context, node, kPermTensor);
   const int32_t* perm_data = perm_tensor->data.i32;

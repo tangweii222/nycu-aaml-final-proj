@@ -19,6 +19,23 @@
 // op. No file outside the op kernels (e.g. micro_graph.cc) is touched.
 // Rows that are skipped keep stale data. Only TRANSPOSE/RESHAPE (pure data
 // movement) and other limited ops ever read them, so they never reach row 0.
+//
+// Constant attention scale (TA rulings #1 and #2). Plan() also looks for the
+// pattern  BMM(Q,K^T) -> MUL(scale) -> {ADD...} -> SOFTMAX -> BMM(P,V) ->
+// {TRANSPOSE, RESHAPE} -> FULLY_CONNECTED. If the scale MUL's int8 output is
+// the same for all 256 input values (checked with the node's own quantization
+// parameters and TFLM's int8 MUL arithmetic) and every other ADD input is
+// broadcast along the query axis, then every query row (and head) of the
+// SOFTMAX input is identical, so:
+//   * the QK^T BMM and every op that only feeds it (Q / K FULLY_CONNECTED,
+//     RESHAPE, TRANSPOSE) are skipped (SkipNode()). The scale MUL still runs
+//     on row 0 of each head; it reads whatever is in the QK^T buffer, which is
+//     fine because its output does not depend on its input.
+//   * the MUL, ADDs, SOFTMAX and the PV BMM compute row 0 of each head only.
+//   * the output-projection FULLY_CONNECTED computes row 0 and copies it to
+//     the other rows (BroadcastRow0()), so the residual ADD sees full data.
+// Nothing here depends on the input sample: the constant comes from model
+// parameters, and the query-axis broadcast from tensor shapes.
 #ifndef PLATFORM_SW_PROJECT_CLS_SKIP_H_
 #define PLATFORM_SW_PROJECT_CLS_SKIP_H_
 
@@ -30,6 +47,10 @@ int NumOps();             // ops in subgraph 0 once planned, else 0
 int LimitedOps();         // number of ops planned as row-0-only
 bool IsLimited(int op_index);
 void SetEnabled(bool on);  // host test switch (default on)
+void SetAttnEnabled(bool on);  // host test switch for the attention part
+int AttnLayers();         // attention blocks using the constant-scale path
+int SkippedOps();         // ops skipped by it
+bool IsSkipped(int op_index);
 
 // All mutable state lives in one struct larger than 8 bytes. The RISC-V
 // toolchain puts smaller zero-initialised globals in .sbss, which the
@@ -42,20 +63,47 @@ struct State {
   int limited_count;
   bool planned;
   bool disabled;
+  bool attn_disabled;
   bool row0;  // current op only needs index 0 of the second-to-last axis
+  bool skip;  // current op's output is never read: do nothing
+  bool bcast;  // compute row 0, then copy it to every row
+  int attn_layers;
+  int skipped_count;
 };
 extern State g_state;
 
 inline bool Row0Only() { return g_state.row0; }
+inline bool SkipNode() { return g_state.skip; }
+inline bool BroadcastRow0() { return g_state.bcast; }
 
 // RAII guard for a kernel's Eval: sets Row0Only() for this node and always
 // clears it on return (early returns included).
 struct NodeScope {
   explicit NodeScope(int output_tensor) { EnterNode(output_tensor); }
-  ~NodeScope() { g_state.row0 = false; }
+  ~NodeScope() {
+    g_state.row0 = false;
+    g_state.skip = false;
+    g_state.bcast = false;
+  }
   NodeScope(const NodeScope&) = delete;
   NodeScope& operator=(const NodeScope&) = delete;
 };
+
+#if defined(HOST_SIM)
+// Host simulator only: hashes a kernel's full output (when it computed all
+// rows) so the host can compare every hidden state, not just the logits.
+void HostDebugTensor(int tensor, const void* data, int bytes);  // host_main.cc
+struct DebugScope {
+  DebugScope(int tensor, const void* data, int bytes)
+      : t(tensor), d(data), n(bytes) {}
+  ~DebugScope() {
+    if (!g_state.row0 && !g_state.skip) HostDebugTensor(t, d, n);
+  }
+  int t;
+  const void* d;
+  int n;
+};
+#endif
 
 }  // namespace cls_skip
 

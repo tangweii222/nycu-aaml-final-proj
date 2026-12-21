@@ -47,7 +47,16 @@ const Menu kMainMenu = {
 
 }  // namespace
 
+// AAML: runtime/crt0.s only zeroes [__bss_start, __bss_end). The small-data
+// .sbss that the linker places after it (our 4-byte globals, and newlib's
+// __malloc_top_pad / __malloc_max_* / errno) keeps whatever was in DDR, and
+// a garbage __malloc_top_pad makes malloc fail, so printf("%f") prints junk.
+// Which garbage it gets depends on the link layout. Clear it first thing.
+extern "C" char __bss_end[];
+extern "C" char _end[];
+
 int main(void) {
+  for (char* p = __bss_end; p < _end; ++p) *p = 0;
   menu_run(&kMainMenu);
   return 0;
 }

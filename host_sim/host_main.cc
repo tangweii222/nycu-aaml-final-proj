@@ -97,6 +97,18 @@ static void dump_ops(const tflite::Model* model) {
          total_fc / 1e6, total_bmm / 1e6);
 }
 
+// --dump: print an FNV-1a hash of every full ADD output (cls_skip.h).
+static bool g_dump = false;
+namespace cls_skip {
+void HostDebugTensor(int tensor, const void* data, int bytes) {
+  if (!g_dump) return;
+  uint64_t h = 1469598103934665603ull;
+  const uint8_t* p = static_cast<const uint8_t*>(data);
+  for (int i = 0; i < bytes; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+  printf("dump t%d n%d %016llx\n", tensor, bytes, (unsigned long long)h);
+}
+}  // namespace cls_skip
+
 int main(int argc, char** argv) {
   const tflite::Model* model = tflite::GetModel(g_model);
   if (argc > 1 && !strcmp(argv[1], "--ops")) { dump_ops(model); return 0; }
@@ -105,6 +117,9 @@ int main(int argc, char** argv) {
   if (argc > 1 && !strcmp(argv[1], "--prof")) { prof = true; --argc; ++argv; }
   // --no-skip: disable last-layer [CLS]-row skipping (for A/B comparison).
   if (argc > 1 && !strcmp(argv[1], "--no-skip")) { cls_skip::SetEnabled(false); --argc; ++argv; }
+  // --no-attn: disable the constant-scale attention path (A/B comparison).
+  if (argc > 1 && !strcmp(argv[1], "--no-attn")) { cls_skip::SetAttnEnabled(false); --argc; ++argv; }
+  if (argc > 1 && !strcmp(argv[1], "--dump")) { g_dump = true; --argc; ++argv; }
   bool run[5] = {argc <= 1, argc <= 1, argc <= 1, argc <= 1, argc <= 1};
   for (int i = 1; i < argc; ++i) { int s = atoi(argv[i]); if (s >= 0 && s < 5) run[s] = true; }
 
@@ -118,6 +133,10 @@ int main(int argc, char** argv) {
   printf("cls_skip: %d ops planned row-0-only:", cls_skip::LimitedOps());
   for (int i = 0; i < 1024; ++i) if (cls_skip::IsLimited(i)) printf(" %d", i);
   printf("\n");
+  printf("attention: %d blocks use the constant-scale path, %d ops skipped:",
+         cls_skip::AttnLayers(), cls_skip::SkippedOps());
+  for (int i = 0; i < 1024; ++i) if (cls_skip::IsSkipped(i)) printf(" %d", i);
+  printf("\n");
 
   reset_profile_state();
   for (size_t s = 0; s < model_io_sample_count(); ++s) {
@@ -125,6 +144,22 @@ int main(int argc, char** argv) {
     model_io_prepare_input(interpreter.input(0), s);
     model_io_prepare_input(interpreter.input(1), s);
     if (!run[s]) continue;
+    // AAML_RAND="L:seed": random token ids, attention mask = L ones then zeros
+    // (the hidden-test format). Used to compare --no-attn against default.
+    if (const char* r = getenv("AAML_RAND")) {
+      int L = 125, seed = 1;
+      sscanf(r, "%d:%d", &L, &seed);
+      uint32_t x = 2463534242u ^ (uint32_t)seed * 2654435761u;
+      for (int k = 0; k < 2; ++k) {
+        TfLiteTensor* in = interpreter.input(k);
+        const bool mask = in->name && strstr(in->name, "attention_mask");
+        for (int j = 0; j < 125; ++j) {
+          x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+          in->data.i32[j] = mask ? (j < L) : (j < L ? (j == 0 ? 101 : 1000 + (int)(x % 29000)) : 0);
+        }
+      }
+      printf("AAML_RAND: L=%d seed=%d\n", L, seed);
+    }
     printf("\n===== Test Case %u =====\n", (unsigned)s);
     auto t0 = std::chrono::steady_clock::now();
     if (interpreter.Invoke() != kTfLiteOk) { printf("Invoke failed\n"); return 3; }
