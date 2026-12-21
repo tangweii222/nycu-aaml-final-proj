@@ -22,7 +22,6 @@ limitations under the License.
 #include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "tensorflow/lite/micro/micro_profiler.h"
-#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 #include "tensorflow/lite/schema/schema_generated.h"
 
 namespace tflite {
@@ -89,7 +88,6 @@ TfLiteStatus MicroGraph::InitSubgraphs() {
 
 TfLiteStatus MicroGraph::PrepareSubgraphs() {
   int previous_subgraph_idx = current_subgraph_index_;
-  cls_skip::Plan(model_);  // AAML: one-time graph analysis (not timed)
 
   for (size_t subgraph_idx = 0; subgraph_idx < subgraphs_->size();
        subgraph_idx++) {
@@ -171,9 +169,7 @@ TfLiteStatus MicroGraph::InvokeSubgraph(int subgraph_idx) {
 #endif
 
     TFLITE_DCHECK(registration->invoke);
-    cls_skip::BeginOp(subgraph_idx, static_cast<int>(i));  // AAML
     TfLiteStatus invoke_status = registration->invoke(context_, node);
-    cls_skip::EndOp();  // AAML
 
     // All TfLiteTensor structs used in the kernel are allocated from temp
     // memory in the allocator. This creates a chain of allocations in the

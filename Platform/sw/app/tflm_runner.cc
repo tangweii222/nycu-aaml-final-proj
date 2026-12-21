@@ -10,6 +10,7 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 #if NPU_OP_PROFILE
 #include "op_profiler.h"
 #endif
@@ -69,6 +70,9 @@ void tflm_run_inference(void) {
     printf("AllocateTensors failed.\n");
     return;
   }
+  // AAML: one-time graph analysis for [CLS]-row skipping (before any timed
+  // Invoke; see project/cls_skip.h).
+  cls_skip::Plan(model);
 
   TfLiteTensor* input_0 = interpreter.input(0);
   TfLiteTensor* input_1 = interpreter.input(1);

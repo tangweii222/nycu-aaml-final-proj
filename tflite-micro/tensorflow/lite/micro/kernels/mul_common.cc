@@ -24,6 +24,7 @@ limitations under the License.
 #include "fast_ops.h"  // AAML: fast int8 element-wise kernels
 #include "tensorflow/lite/micro/kernels/mul.h"
 #include "tensorflow/lite/micro/memory_helpers.h"
+#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 
@@ -99,6 +100,7 @@ TfLiteStatus EvalMulQuantizedReference(TfLiteContext* context, TfLiteNode* node,
                                        const TfLiteEvalTensor* input1,
                                        const TfLiteEvalTensor* input2,
                                        TfLiteEvalTensor* output) {
+  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   tflite::ArithmeticParams op_params = {};
   op_params.quantized_activation_min = data->output_activation_min;
   op_params.quantized_activation_max = data->output_activation_max;

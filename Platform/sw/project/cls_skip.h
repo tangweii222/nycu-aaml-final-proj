@@ -2,7 +2,7 @@
 // FAQ: after the final STRIDED_SLICE only row 0 of the last encoder layer is
 // read, so ops whose other rows are never consumed may compute row 0 only).
 //
-// Plan() runs once at AllocateTensors time (MicroGraph::PrepareSubgraphs, not
+// Plan() runs once, right after AllocateTensors() in app/tflm_runner.cc (not
 // timed). It does not hard-code op indices; it analyses the model:
 //   1. The STRIDED_SLICE's constant begin/end/strides/masks are read and
 //      checked to select exactly index 0 of the input's second-to-last axis.
@@ -14,6 +14,9 @@
 //   3. An op is limited when its output needs only index 0 of the
 //      second-to-last axis and its kernel honours Row0Only() (FC, BMM, ADD,
 //      SUB, MUL, SQUARED_DIFFERENCE, MEAN, SOFTMAX, RSQRT).
+// At run time each hooked kernel's Eval opens a NodeScope with its node's
+// output tensor index; Row0Only() is true only inside the Eval of a limited
+// op. No file outside the op kernels (e.g. micro_graph.cc) is touched.
 // Rows that are skipped keep stale data. Only TRANSPOSE/RESHAPE (pure data
 // movement) and other limited ops ever read them, so they never reach row 0.
 #ifndef PLATFORM_SW_PROJECT_CLS_SKIP_H_
@@ -22,8 +25,8 @@
 namespace cls_skip {
 
 void Plan(const void* model);  // const tflite::Model*
-void BeginOp(int subgraph_index, int op_index);
-void EndOp();
+void EnterNode(int output_tensor);  // node->outputs->data[0]
+int NumOps();             // ops in subgraph 0 once planned, else 0
 int LimitedOps();         // number of ops planned as row-0-only
 bool IsLimited(int op_index);
 void SetEnabled(bool on);  // host test switch (default on)
@@ -40,12 +43,19 @@ struct State {
   bool planned;
   bool disabled;
   bool row0;  // current op only needs index 0 of the second-to-last axis
-  int cur_op;  // index of the op being invoked (for the op profiler)
 };
 extern State g_state;
 
 inline bool Row0Only() { return g_state.row0; }
-inline int CurrentOp() { return g_state.cur_op; }
+
+// RAII guard for a kernel's Eval: sets Row0Only() for this node and always
+// clears it on return (early returns included).
+struct NodeScope {
+  explicit NodeScope(int output_tensor) { EnterNode(output_tensor); }
+  ~NodeScope() { g_state.row0 = false; }
+  NodeScope(const NodeScope&) = delete;
+  NodeScope& operator=(const NodeScope&) = delete;
+};
 
 }  // namespace cls_skip
 

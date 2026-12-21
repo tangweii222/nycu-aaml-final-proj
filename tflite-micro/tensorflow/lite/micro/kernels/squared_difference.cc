@@ -21,6 +21,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "fast_ops.h"  // AAML: fast int8 element-wise kernels
+#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 namespace {
@@ -167,6 +168,7 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
                                     const TfLiteEvalTensor* input1,
                                     const TfLiteEvalTensor* input2,
                                     TfLiteEvalTensor* output) {
+  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   const auto* op_data = static_cast<const OpData*>(node->user_data);
   if (sizeof(T) == 1 &&
       fast_ops::SquaredDifferenceInt8(

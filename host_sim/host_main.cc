@@ -113,6 +113,7 @@ int main(int argc, char** argv) {
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena, sizeof(tensor_arena),
                                        nullptr, prof ? &g_prof : nullptr);
   if (interpreter.AllocateTensors() != kTfLiteOk) { printf("AllocateTensors failed\n"); return 2; }
+  cls_skip::Plan(model);  // as in Platform/sw/app/tflm_runner.cc
   printf("Arena used: %u bytes\n", (unsigned)interpreter.arena_used_bytes());
   printf("cls_skip: %d ops planned row-0-only:", cls_skip::LimitedOps());
   for (int i = 0; i < 1024; ++i) if (cls_skip::IsLimited(i)) printf(" %d", i);

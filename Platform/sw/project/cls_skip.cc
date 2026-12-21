@@ -21,6 +21,7 @@ constexpr int16_t kFull = -1;   // whole tensor needed
 
 uint8_t g_limited[kMaxOps];     // large: .bss, but written by Plan() anyway
 int16_t g_need[kMaxTensors];
+uint8_t g_limited_out[kMaxTensors];  // 1: produced by a limited op
 
 // Typed views of g_state.
 #define g_model (static_cast<const tflite::Model*>(g_state.model))
@@ -248,8 +249,9 @@ void AnalyseOp(int i) {
       AllInputsFull(op);
       return;
   }
-  if (limited) {
+  if (limited && out >= 0 && out < kMaxTensors) {
     g_limited[i] = 1;
+    g_limited_out[out] = 1;
     ++g_state.limited_count;
   }
 }
@@ -263,8 +265,9 @@ void Plan(const void* model) {
   g_state.limited_count = 0;
   g_state.row0 = false;
   g_state.model = model;
+  // Tensor indices identify nodes, so only single-subgraph models qualify.
   if (g_model == nullptr || g_model->subgraphs() == nullptr ||
-      g_model->subgraphs()->size() < 1) {
+      g_model->subgraphs()->size() != 1) {
     return;
   }
   g_state.subgraph = g_model->subgraphs()->Get(0);
@@ -272,7 +275,10 @@ void Plan(const void* model) {
   const int nops = static_cast<int>(g_sg->operators()->size());
   const int nt = static_cast<int>(g_sg->tensors()->size());
   if (nops > kMaxOps || nt > kMaxTensors) return;
-  for (int t = 0; t < nt; ++t) g_need[t] = kUnset;
+  for (int t = 0; t < nt; ++t) {
+    g_need[t] = kUnset;
+    g_limited_out[t] = 0;
+  }
   if (g_sg->outputs()) {
     for (unsigned j = 0; j < g_sg->outputs()->size(); ++j) {
       Merge(g_sg->outputs()->Get(j), kFull);
@@ -285,13 +291,13 @@ void Plan(const void* model) {
   g_state.num_ops = nops;
 }
 
-void BeginOp(int subgraph_index, int op_index) {
-  g_state.cur_op = subgraph_index == 0 ? op_index : -1;
-  g_state.row0 = !g_state.disabled && subgraph_index == 0 && op_index >= 0 &&
-                 op_index < g_state.num_ops && g_limited[op_index] != 0;
+void EnterNode(int output_tensor) {
+  g_state.row0 = !g_state.disabled && g_state.num_ops > 0 &&
+                 output_tensor >= 0 && output_tensor < kMaxTensors &&
+                 g_limited_out[output_tensor] != 0;
 }
 
-void EndOp() { g_state.row0 = false; }
+int NumOps() { return g_state.num_ops; }
 
 int LimitedOps() { return g_state.limited_count; }
 

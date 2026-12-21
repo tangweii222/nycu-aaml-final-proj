@@ -15,7 +15,10 @@ uint32_t OpProfiler::BeginEvent(const char* tag) {
 
 void OpProfiler::EndEvent(uint32_t) {
   uint64_t dt = perf_get_mcycle64() - t0_;
-  const int op = cls_skip::CurrentOp();
+  // One event per op, in execution order (MicroGraph::InvokeSubgraph), so
+  // the op index is the event count modulo the number of ops.
+  const int nops = cls_skip::NumOps();
+  const int op = nops > 0 ? static_cast<int>(seq_++ % nops) : -1;
   if (op >= 0 && op < kMaxOpIdx) {
     op_cycles_[op] += (uint32_t)dt;
     op_tag_[op] = tag_;

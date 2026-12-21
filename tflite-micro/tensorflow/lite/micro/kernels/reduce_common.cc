@@ -26,6 +26,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/micro_log.h"
 #include "fast_ops.h"  // AAML: fast int8 element-wise kernels
 #include "tensorflow/lite/micro/micro_utils.h"
+#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 
@@ -185,6 +186,7 @@ template <typename integer_type>
 TfLiteStatus EvalIntegerMean(TfLiteContext* context, TfLiteNode* node,
                              int num_axis, OpDataReduce* op_data,
                              int* temp_index, int* resolved_axis) {
+  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   int32_t* temp_sum = static_cast<int32_t*>(
       context->GetScratchBuffer(context, op_data->temp_buffer_idx));
 

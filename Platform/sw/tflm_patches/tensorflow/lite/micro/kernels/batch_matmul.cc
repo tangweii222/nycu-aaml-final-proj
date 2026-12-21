@@ -28,6 +28,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "fast_ops.h"  // AAML: fast int8 row/column transpose
 #include "tensorflow/lite/micro/micro_log.h"
+#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 namespace {
@@ -472,6 +473,7 @@ TfLiteStatus EvalInt16(TfLiteContext* context, const OpData& data,
 // where output is a C X A column-oriented, which is equivalent to
 // A X C row-oriented.
 TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
+  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   EvalOpContext op_context(context, node);
   OpData* op_data = op_context.op_data;
   const TfLiteEvalTensor* lhs = op_context.lhs;

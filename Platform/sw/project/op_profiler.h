@@ -33,6 +33,7 @@ class OpProfiler : public tflite::MicroProfilerInterface {
   static constexpr int kMaxOpIdx = 400;
   uint32_t op_cycles_[kMaxOpIdx] = {};
   const char* op_tag_[kMaxOpIdx] = {};
+  uint32_t seq_ = 0;
 };
 
 #endif  // PLATFORM_SW_PROJECT_OP_PROFILER_H_
