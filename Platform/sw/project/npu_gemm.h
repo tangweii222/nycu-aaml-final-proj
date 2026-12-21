@@ -52,5 +52,9 @@ struct NpuGemmStats {
   uint64_t t_copy_in, t_cache, t_run, t_copy_out;
 };
 extern NpuGemmStats g_npu_gemm_stats;
+#if NPU_OP_PROFILE
+void npu_gemm_print_shapes();  // per-shape cache / RUN cycles
+void npu_gemm_microbench();    // synthetic shapes, RUN cycles
+#endif
 
 #endif  // PLATFORM_SW_PROJECT_NPU_GEMM_H_

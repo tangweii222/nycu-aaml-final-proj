@@ -1,4 +1,4 @@
-# BERT-Medium NPU — 設計與進度（2026-12-21，Day 3：硬體 element-wise / softmax engine、GEMM 任意對齊）
+# BERT-Medium NPU — 設計與進度（2026-12-21，Day 3：硬體 element-wise / softmax engine、GEMM 任意對齊、GEMM posted writes）
 
 > 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
 
@@ -17,6 +17,7 @@
 | Day 2：CPU elementwise 快速路徑 + 最後一層 [CLS] 跳過 | ✅ | board **5/5 PASS**；每筆 **約 0.49 B cycles**（3.52 B → 0.49 B，約 7.2 倍）；host self-test 2240 次呼叫全部逐 byte 等於 reference，見 §6.2 |
 | Day 3：NPU 加入 element-wise engine、softmax row engine，PE 乘法器改用 DSP | ✅ | board **5/5 PASS**；每筆 **約 0.151 B cycles**（0.487 B → 0.151 B，約 3.2 倍；5 筆 11.60 s）；Vivado timing **MET**（WNS +0.088 ns、WHS +0.014 ns），見 §3.1、§6.3 |
 | Day 3（續）：GEMM 直接讀寫任意 byte 對齊的 A / B / C（不再複製） | ✅ | board **5/5 PASS**；每筆 **約 0.126 B cycles**（5 筆 628.4 M cycles、**9.67 s**）；Vivado **WNS +0.139 ns、WHS +0.008 ns**，見 §3.2、§6.3 |
+| Day 4：GEMM writer 改成 posted writes（不等每段的 B response） | ✅ | board **5/5 PASS**；5 筆 **593.8 M cycles、9.13 s**（−5.5%）；BMM 每次 RUN 約 3 倍快；Vivado **WNS +0.255 ns、WHS +0.009 ns**，見 §3.3、§6.4 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -83,6 +84,14 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **驗證**：Verilator 隨機案例改成 2/3 是任意對齊（K 1–2048、A / B / C 的 byte offset 0–3、任意 stride、N_real = N − 0..7），另外加了 attention 原始 shape 與「每列 C 都跨 4 KiB」的 20 個案例，檢查整個 C 區域（含前後 guard 與列與列之間的空隙）；seeds 1 / 5 / 7 / 11 / 99 / 4242 / 12345 / 31337 全部 PASS，0 個協定錯誤。host 5/5，最終輸出 md5 與之前相同。
 
 > ⚠️ **上板時找到的 bug（與新硬體無關，但之前是運氣好才沒發生）**：三個 driver 的 `s_sync_word`（`cache_sync_token()` 用來做 load-use barrier 的 4-byte global）被 GCC 放在 `.sbss.*`，template 的 `crt0` 不會清。softmax engine 的 `STATS` 用 `rs2 = D + token`，所以只要那個位址在 DDR 裡剛好不是 0，row 長度就錯了，engine 會寫超出 buffer（症狀：0/5 FAIL，而且之後的 `printf` 輸出亂掉）。換了 driver 之後 memory layout 改變才觸發。修法：token 在 load 之後用 `and rd, rd, zero` 強制為 0（仍保留 load-use 相依）。用二分法確認：舊 software + 新 bitstream 5/5、只讓 A/B 不複製 5/5、只讓 C 不複製 0/5；另外寫了板上 GEMM 自我測試（108 個任意對齊案例，含跨 4 KiB）在板子上全部 PASS，排除了硬體 writer；最後在逐次呼叫檢查的 build 裡發現計數器的初值不是 0，才找到 `.sbss`。
+
+### 3.3 Day 4：GEMM writer 改成 posted writes
+
+* **量測**（RTL sim perf 模式 + 板上 microbenchmark，見 §6.4）：BMM 在板上比 RTL sim 慢約 6 倍，FC 卻差不多。testbench 加上固定 DDR 延遲（`NPU_RLAT` / `NPU_BLAT`）後找到原因：writer 每寫一段（≤ 8 bytes）就停在 `WS_B` 等那段的 `BVALID`，所以 C 的每一段都付一次完整的寫入來回。QKᵀ（125×125×64）有約 2,000 段，K = 64 時運算時間蓋不住這個延遲；blat 每多 1 cycle，總時間約多 2,000 cycles。讀延遲的影響小很多。
+* **改法**（`NPU.v` writer）：最後一個 W beat 送出後直接處理下一段，不等 B；`b_pend` 計算還沒收到 B 的寫入（最多 8 筆在途，同一個 AXI ID，interconnect 會照順序處理），`all_done` 多一個條件 `b_pend == 0`，所以 RUN 仍然要等全部寫入落地才結束，CPU 看到的行為不變。各段不會寫到同一個 byte；同一列相鄰兩段若共用一個 word，strobe 互不重疊，而且兩段在時間上隔了一整輪 m-tile。
+* **板上寫回應延遲**：用改之前的 microbench（QKᵀ 85.2 K cycles）對照 sim 的延遲掃描，約 **34 cycles**。
+* **驗證**：testbench 的 B response 改成可以多筆同時在途（原本是排隊依序倒數）；seeds 1 / 7 / 99 / 4242（隨機延遲）與 5 / 11（blat 40）、12345（rlat 25、blat 60）全部 813 PASS、0 個協定錯誤。
+* **成本**：NPU 7,713 → 7,720 LUT；WNS +0.255 ns、WHS +0.009 ns。
 
 ## 4. 驗證
 
@@ -184,6 +193,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 | + PE 乘法器改 DSP（timing 修正，cycles 不變）+ BMM 複製改 word / 不再複製 B | 765 M | 11.8 s | BMM 272 M → 172 M |
 | + RESHAPE 走 EW engine 複製 | 754 M | 11.60 s | RESHAPE 58 M → 29 M（profile build） |
 | + GEMM 直接讀寫任意對齊的 A / B / C（§3.2）、`.sbss` token 修正 | **628 M** | **9.67 s** | BMM 172 M → 82 M（copy_in / copy_out 87 M → 0） |
+| + GEMM posted writes（§3.3，Day 4） | **594 M** | **9.13 s** | BMM 82.5 M → 58.3 M、FC 156.9 M → 146.6 M（profile build） |
 
 * **正確性**：最後一版 5/5 PASS（628,295,869 cycles，每筆約 125.7 M；兩次 build 結果 628.39 M / 628.30 M）。Vivado：**WNS +0.139 ns、WHS +0.008 ns**；LUT 36,388（57.4%）、DSP 151 / 240、BRAM tile 94。NPU 本身 7.7 K LUT、147 DSP。
   * 754 M 那一版（GEMM 還要求對齊）：WNS +0.088 ns、WHS +0.014 ns，LUT 35,948（56.7%）、DSP 150；**從乾淨 clone + patch 重新合成並上板也是 5/5、754.05 M**。
@@ -221,12 +231,31 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
   GEMM 各階段：cache walk 23.7 M、NPU run 178.1 M；SM 35,040 rows、0 個 CPU fallback；EW 860 次、0 reject。
 * ⚠️ **板子要每次 run 前重新 `make prog`**：今晚 4 次卡住（`!@#` 之後沒輸出，或 `Samples: 5` 之後沒輸出）都發生在「同一次 program 之後的第二次 run」；重新 `make prog`（不會重新合成）之後同一個 binary 就 5/5 PASS。Day 2 的 clean-clone binary（`eeba8b6`，還沒有新 engine）也遇過，所以不是新 engine 造成的；修掉 `.sbss` token 之後（§3.2）同一個 628 M binary 不重新 program 連跑第二次仍然卡在上傳後，所以原因也不是 token。助教的流程是 `make prog` → `make run`，每次都是剛 program 完。
 
+### 6.4 Day 4：GEMM posted writes（board，65 MHz）
+
+兩個 bitstream 都用同一個 profile binary（`-DNPU_OP_PROFILE=1`，會印每種 GEMM shape 的 cache / RUN cycles，並跑一組 microbenchmark），每次都是剛 program 完就跑。
+
+* 正式 build：**5/5 PASS，593,759,340 cycles**（628 M 版本的正式 binary 原封不動，只換 bitstream）。正式 binary 重新編譯後與 628 M 版本逐 byte 相同（profile 相關程式碼都在 `#if NPU_OP_PROFILE` 裡）。
+
+| GEMM shape（M×N×K） | 每次 RUN：628 M 版本 | posted writes |
+|---|---:|---:|
+| QKᵀ 125×125×64 | 85.2 K | **27.1 K** |
+| PV 125×64×125 | 48.6 K | **20.5 K** |
+| FC 125×512×512 | 329.5 K | 293.8 K |
+| FFN1 125×2048×512 | 1,223 K | 1,081 K |
+| FFN2 125×512×2048 | 1,173 K | 1,173 K |
+
+* profile build 總計 635.6 M → 601.2 M；BATCH_MATMUL 82.5 M → 58.3 M，FULLY_CONNECTED 156.9 M → 146.6 M。
+* **BMM 剩下的時間大多不在 NPU**：BMM 的 GEMM RUN 合計 13.3 M、cache walk 7.7 M，其餘約 36 M 是 `batch_matmul.cc` 在 CPU 上把 PV 的 V 轉置（`adj_y = 0`；op 23 QKᵀ 1.72 M vs op 31 PV 5.83 M，5 筆合計）。`fast_ops::TransposeLast2Int8` 目前一次寫一個 byte、每次跳 125 bytes，約 14 cycles/byte。
+* ⚠️ profile 用的計數器也踩到 `.sbss`：第一版的 `static int s_nshapes = 0` 被放進 `.sbss`，初值不是 0，板子在第一次推論就卡住。改成把計數與表格放進同一個 struct（> 8 bytes，進 `.bss`）。
+
 ## 7. 下一步優化（供分工討論）
 
 Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
 
 | 方向 | 預期效益 | 難度 | 依據 |
 |---|---|---|---|
+| **Day 4 profile：attention 的資料搬移**（TRANSPOSE 74.5 M + RESHAPE 28.9 M + BMM 內的 V 轉置約 36 M，合計約 23%）：先把 `TransposeLast2Int8` 改成 4×4 word 區塊轉置；再做 NPU 2D strided copy 處理 head split / merge 的 64-byte 區塊與 RESHAPE | 軟體約 20–25 M；strided copy 最多約 100 M | 低（軟體）/ 中（硬體） | §6.4 |
 | EW engine 把讀 / 算 / 寫重疊（chunk 雙緩衝）、一次處理一個 word | ADD/MUL/SUB/SQDIFF 合計約 25%（628 M 版本）；EW 相關 op（含 RESHAPE）板上 185.9 M cycles / 57.0 M 元素 ≈ 3.3 cycles/元素（含 driver 與建表），RTL sim 約 1.7 | 中 | §6.3 |
 | MEAN（LayerNorm 的 row 平均）做成 EW 的 row reduction 模式 | 約 13% | 中 | §6.3 |
 | TRANSPOSE（head split / merge）改成 NPU 的 2D strided DMA | 約 12% | 中 | §6.3 |
@@ -236,7 +265,7 @@ Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完�
 
 ## 8. 修改的檔案（README 要給助教看）
 
-* `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊。
+* `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`）。
 * `tflite-micro/.../reference/fully_connected.h`：新增 `FullyConnectedInt8Npu`，**必改**。
 * `tflite-micro/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。
 * `tflite-micro/.../micro/kernels/fully_connected.cc`：int8 路由到 NPU 版本。屬於「與模型相關的 TFLM op 檔」；原 reference 版本在 `integer_ops/` 下，不在必改清單內，所以需要這行路由。

@@ -13,6 +13,25 @@
 
 NpuGemmStats g_npu_gemm_stats = {0, 0, 0, 0, 0, 0, 0};
 
+#if NPU_OP_PROFILE
+// Profile builds only: cache-walk / RUN cycles per (M, N, K) shape.
+namespace {
+struct ShapeProf { int M, N, K; uint32_t calls; uint64_t t_cache, t_run; };
+constexpr int kMaxShapes = 16;
+// Count and table in one >8-byte object: it goes to .bss, which crt0 clears
+// (a lone int would go to .sbss, which the template crt0 does not clear).
+struct ShapeTable { ShapeProf e[kMaxShapes]; int n; };
+ShapeTable s_shapes;
+void shape_add(int M, int N, int K, uint64_t tc, uint64_t tr) {
+  for (int i = 0; i < s_shapes.n; ++i) {
+    ShapeProf& e = s_shapes.e[i];
+    if (e.M == M && e.N == N && e.K == K) { e.calls++; e.t_cache += tc; e.t_run += tr; return; }
+  }
+  if (s_shapes.n < kMaxShapes) s_shapes.e[s_shapes.n++] = {M, N, K, 1, tc, tr};
+}
+}  // namespace
+#endif
+
 namespace {
 
 // ---------------------------------------------------------------------------
@@ -235,5 +254,58 @@ bool npu_gemm_int8(const int8_t* A, int lda, int32_t a_off,
   g_npu_gemm_stats.t_copy_out += t4 - t3;
   g_npu_gemm_stats.calls++;
   g_npu_gemm_stats.macs += (uint64_t)M * N * K;
+#if NPU_OP_PROFILE
+  shape_add(M, N, K, t2 - t1, t3 - t2);
+#endif
   return true;
 }
+
+#if NPU_OP_PROFILE
+#include <stdio.h>
+void npu_gemm_print_shapes() {
+  printf("---- NPU GEMM per shape (M N K: calls cache run run/call MAC/cyc*10) ----\n");
+  for (int i = 0; i < s_shapes.n; ++i) {
+    const ShapeProf& e = s_shapes.e[i];
+    const uint64_t per = e.t_run / e.calls;
+    const uint64_t mpc10 = per ? (uint64_t)e.M * e.N * e.K * 10 / per : 0;
+    printf("gemm %d %d %d: %u %lu %lu %lu %lu\n", e.M, e.N, e.K, (unsigned)e.calls,
+           (unsigned long)e.t_cache, (unsigned long)e.t_run, (unsigned long)per,
+           (unsigned long)mpc10);
+  }
+}
+
+// Synthetic shapes (RUN cycles only, median of 3) to separate DDR latency
+// effects: rows of A, C row segments, K depth. Static buffers, profile only.
+namespace {
+alignas(32) int8_t s_mb_a[128 * 1024];
+alignas(32) int8_t s_mb_b[512 * 512];
+alignas(32) int8_t s_mb_c[128 * 512];
+}  // namespace
+void npu_gemm_microbench() {
+  struct { const char* n; int M, N, K, ldc; } sh[] = {
+      {"qk_direct", 125, 125, 64, 125},
+      {"qk_alignC", 125, 128, 64, 128},
+      {"k256", 125, 128, 256, 128},
+      {"k1024", 125, 128, 1024, 128},
+      {"m32", 32, 128, 64, 128},
+      {"m8", 8, 128, 64, 128},
+      {"n512", 125, 512, 64, 512},
+      {"n8", 125, 8, 64, 8},
+      {"fc512", 125, 512, 512, 512},
+  };
+  for (int i = 0; i < (int)sizeof(s_mb_a); ++i) s_mb_a[i] = (int8_t)(i * 7);
+  for (int i = 0; i < (int)sizeof(s_mb_b); ++i) s_mb_b[i] = (int8_t)(i * 13);
+  printf("---- NPU GEMM microbench (RUN cycles, min of 3) ----\n");
+  for (auto& x : sh) {
+    uint64_t best = ~0ull;
+    for (int r = 0; r < 3; ++r) {
+      const uint64_t before = g_npu_gemm_stats.t_run;
+      npu_gemm_int8(s_mb_a, x.K, 3, s_mb_b, x.K, -2, false, nullptr, s_mb_c, x.ldc,
+                    x.M, x.N, x.K, 1518500250, -9, -3, -128, 127);
+      const uint64_t d = g_npu_gemm_stats.t_run - before;
+      if (d < best) best = d;
+    }
+    printf("mb %-10s %d %d %d: %lu\n", x.n, x.M, x.N, x.K, (unsigned long)best);
+  }
+}
+#endif

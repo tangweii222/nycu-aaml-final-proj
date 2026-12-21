@@ -830,6 +830,14 @@ module NPU #(
     // One output row segment = nv bytes (nv <= TN; columns >= N are masked)
     // at any byte address: up to 3 aligned words with byte strobes, split
     // into two bursts if it would cross a 4 KiB boundary.
+    // Writes are posted: the next segment's AW is issued without waiting for
+    // the previous B response (up to B_MAX outstanding, same AXI ID, so the
+    // interconnect keeps them in order). RUN completes only when every B
+    // response has arrived (b_pend == 0 in all_done). Segments never share
+    // a byte; two segments of one row can share a word only with disjoint
+    // strobes, and they are a whole m-tile loop apart.
+    localparam B_MAX = 8;
+    reg [3:0] b_pend;             // GEMM write bursts awaiting their B response
     localparam [2:0] WS_IDLE = 3'd0, WS_AW = 3'd1, WS_W = 3'd2, WS_B = 3'd3, WS_AW2 = 3'd4;
     reg [2:0] ws;
     reg [95:0] w_data;            // segment shifted to its byte lane
@@ -862,7 +870,7 @@ module NPU #(
         end else begin
             ws_pop <= 1'b0;
             case (ws)
-                WS_IDLE: if (wf_count != 0 && !ws_pop) begin
+                WS_IDLE: if (wf_count != 0 && !ws_pop && b_pend < B_MAX - 1) begin
                     ws_pop <= 1'b1;
                     if (wf_wr[wf_rp]) begin
                         w_data <= {32'd0, wf_data[wf_rp]} << {wq_addr[1:0], 3'b000};
@@ -898,7 +906,10 @@ module NPU #(
                     if (g_wlast) begin
                         g_wvalid <= 1'b0;
                         g_wlast  <= 1'b0;
-                        ws <= WS_B;
+                        // posted: do not wait for B (counted in b_pend)
+                        w_base <= w_base + {28'd0, w_blen, 2'b00};
+                        w_left <= w_left - w_blen;
+                        ws <= (w_left == w_blen) ? WS_IDLE : WS_AW2;
                     end else begin
                         g_wdata <= w_data[32*w_k +: 32];
                         g_wstrb <= w_strb[4*w_k +: 4];
@@ -907,14 +918,18 @@ module NPU #(
                         w_k     <= w_k + 1'b1;
                     end
                 end
-                WS_B: if (M_AXI_BVALID) begin
-                    w_base <= w_base + {28'd0, w_blen, 2'b00};
-                    w_left <= w_left - w_blen;
-                    ws <= (w_left == w_blen) ? WS_IDLE : WS_AW2;
-                end
                 default: ws <= WS_IDLE;
             endcase
         end
+    end
+
+    // outstanding GEMM write bursts: +1 at the last W beat, -1 per B response
+    // (only the GEMM engine writes while running; BREADY is tied high)
+    wire b_inc = running && g_wvalid && g_wlast && M_AXI_WREADY;
+    wire b_dec = running && M_AXI_BVALID;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) b_pend <= 4'd0;
+        else b_pend <= b_pend + (b_inc ? 4'd1 : 4'd0) - (b_dec ? 4'd1 : 4'd0);
     end
 
 
@@ -972,7 +987,7 @@ module NPU #(
     assign all_done = !rd_busy && !cp_active && !cp_in_tile &&
                       !p_v && !s1_v && !s2_v && !s3_v && !sh_busy && !dr_active &&
                       !q0_v && !q1_v && !q2_v && !q3_v && !q4_v && !q5_v && !q6_v &&
-                      (wf_count == 0) && (ws == WS_IDLE) && !ws_pop;
+                      (wf_count == 0) && (ws == WS_IDLE) && !ws_pop && (b_pend == 4'd0);
 endmodule
 
 //////////////////////////////////////////////////////////////////////////////

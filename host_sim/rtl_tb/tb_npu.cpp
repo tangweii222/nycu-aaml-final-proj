@@ -28,7 +28,11 @@ static int r_beat = 0;
 struct WBurst { uint32_t addr; int beats; };
 static std::deque<WBurst> wq;
 static int w_beat = 0;
-static std::deque<int> bq;  // pending B responses (delay)
+static std::deque<uint64_t> bq;  // pending B responses (cycle at which BVALID may rise)
+// Perf mode: fixed DDR latencies (cycles from AR to first R, from WLAST to B)
+// instead of the random ones; -1 = random. AXI channel activity counters.
+static int rlat = -1, blat = -1;
+static uint64_t n_ar = 0, n_aw = 0, cyc_rbusy = 0, cyc_wbusy = 0;
 static long errors = 0;
 
 static uint32_t rd32(uint32_t a) {
@@ -53,7 +57,7 @@ static void tick() {
   }
   dut->M_AXI_AWREADY = (int)(rnd() % 100) >= stall_pct;
   dut->M_AXI_WREADY = !wq.empty() && (int)(rnd() % 100) >= stall_pct;
-  dut->M_AXI_BVALID = !bq.empty() && bq.front() <= 0;
+  dut->M_AXI_BVALID = !bq.empty() && bq.front() <= cyc;   // pipelined write path
   dut->M_AXI_BRESP = 0;
   dut->M_AXI_RRESP = 0; dut->M_AXI_RID = 0;
 
@@ -73,7 +77,8 @@ static void tick() {
 
   if (ar_hs) {
     if ((ar_addr & 0xFFF) + 4 * (ar_len + 1) > 0x1000) { printf("ERROR AR crosses 4KiB %08x len %d\n", ar_addr, ar_len); errors++; }
-    rq.push_back({ar_addr, ar_len + 1, (int)(rnd() % 12) + 4});
+    rq.push_back({ar_addr, ar_len + 1, rlat >= 0 ? rlat : (int)(rnd() % 12) + 4});
+    n_ar++;
   }
   if (r_hs) {
     if (++r_beat == rq.front().beats) { rq.pop_front(); r_beat = 0; }
@@ -82,6 +87,7 @@ static void tick() {
   if (aw_hs) {
     if ((aw_addr & 0xFFF) + 4 * (aw_len + 1) > 0x1000) { printf("ERROR AW crosses 4KiB\n"); errors++; }
     wq.push_back({aw_addr, aw_len + 1});
+    n_aw++;
   }
   if (w_hs) {
     if (wq.empty()) { printf("ERROR W before AW\n"); errors++; }
@@ -92,11 +98,12 @@ static void tick() {
       wr32(wa, (old & ~m) | (w_data & m));
       bool exp_last = (w_beat == wq.front().beats - 1);
       if (w_last != exp_last) { printf("ERROR WLAST mismatch\n"); errors++; }
-      if (++w_beat == wq.front().beats) { wq.pop_front(); w_beat = 0; bq.push_back((int)(rnd() % 6)); }
+      if (++w_beat == wq.front().beats) { wq.pop_front(); w_beat = 0; bq.push_back(cyc + (blat >= 0 ? blat : (int)(rnd() % 6))); }
     }
   }
   if (b_hs) bq.pop_front();
-  if (!bq.empty() && bq.front() > 0) bq.front()--;
+  if (!rq.empty() || dut->M_AXI_ARVALID) cyc_rbusy++;
+  if (!wq.empty() || !bq.empty() || dut->M_AXI_AWVALID) cyc_wbusy++;
 }
 
 static uint32_t op(int f3, int f7, uint32_t rs1, uint32_t rs2) {
@@ -124,6 +131,7 @@ static uint32_t alloc(uint32_t bytes, uint32_t align = 32) {
   uint32_t a = alloc_ptr; alloc_ptr += bytes; return a;
 }
 
+static bool perf_mode = false;
 static bool run_case(const Case& c, const char* name, bool verbose) {
   const int Nr = c.Nr ? c.Nr : c.N;
   alloc_ptr = BASE + 0x1000 + (rnd() % 64) * 32;   // random 4KiB phase
@@ -145,8 +153,13 @@ static bool run_case(const Case& c, const char* name, bool verbose) {
   op(3, 5, c.mult, c.shift);
   op(3, 6, c.bias ? Bi : 0, 0);
   uint64_t t0 = cyc;
+  const uint64_t ar0 = n_ar, aw0 = n_aw, rb0 = cyc_rbusy, wb0 = cyc_wbusy;
   op(3, 7, 0, 0);
   uint64_t cycles = cyc - t0;
+  if (perf_mode)
+    printf("perf %-10s cycles=%llu AR=%llu AW=%llu rbusy=%.0f%% wbusy=%.0f%%\n", name,
+           (unsigned long long)cycles, (unsigned long long)(n_ar - ar0), (unsigned long long)(n_aw - aw0),
+           100.0 * (cyc_rbusy - rb0) / cycles, 100.0 * (cyc_wbusy - wb0) / cycles);
   long bad = 0;
   for (uint32_t i = 0; i < clen; ++i) {
     uint8_t got = mem[C0 - BASE + i];
@@ -345,6 +358,30 @@ int main(int argc, char** argv) {
   for (int i = 0; i < 5; ++i) tick();
   dut->rst_n = 1; tick();
 
+  // Optional fixed DDR latencies (all modes): NPU_RLAT / NPU_BLAT cycles.
+  if (getenv("NPU_RLAT")) rlat = atoi(getenv("NPU_RLAT"));
+  if (getenv("NPU_BLAT")) blat = atoi(getenv("NPU_BLAT"));
+  if (argc > 3 && strcmp(argv[3], "perf") == 0) {
+    // Perf mode: the shapes of the on-board microbench (npu_gemm_microbench),
+    // no stalls, fixed latencies from NPU_RLAT / NPU_BLAT.
+    perf_mode = true; stall_pct = 0;
+    struct { const char* n; int M, N, K, ldc; } sh[] = {
+        {"qk_direct", 125, 125, 64, 125}, {"qk_alignC", 125, 128, 64, 128},
+        {"k256", 125, 128, 256, 128},     {"k1024", 125, 128, 1024, 128},
+        {"m32", 32, 128, 64, 128},        {"m8", 8, 128, 64, 128},
+        {"n512", 125, 512, 64, 512},      {"n8", 125, 8, 64, 8},
+        {"fc512", 125, 512, 512, 512},
+    };
+    bool ok = true;
+    for (auto& x : sh) {
+      const int Np = (x.N + 7) / 8 * 8;
+      Case c{x.M, Np, x.K, x.K, x.K, x.ldc, 3, -2, -3, -128, 127, 1518500250, -9, false};
+      c.Nr = x.N;
+      ok &= run_case(c, x.n, false);
+    }
+    printf("perf rlat=%d blat=%d %s errors=%ld\n", rlat, blat, ok ? "PASS" : "FAIL", errors);
+    return ok && errors == 0 ? 0 : 1;
+  }
   // sanity: template example op (funct3 = 0)
   if (op(0, 5, 10, 20) != 35) { printf("ERROR example op\n"); errors++; }
 

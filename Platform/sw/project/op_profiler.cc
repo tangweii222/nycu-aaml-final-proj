@@ -54,6 +54,10 @@ void OpProfiler::Print() const {
   printf("NPU GEMM phases: copy_in=%lu cache=%lu run=%lu copy_out=%lu\n",
          (unsigned long)g_npu_gemm_stats.t_copy_in, (unsigned long)g_npu_gemm_stats.t_cache,
          (unsigned long)g_npu_gemm_stats.t_run, (unsigned long)g_npu_gemm_stats.t_copy_out);
+#if NPU_OP_PROFILE
+  npu_gemm_print_shapes();
+  npu_gemm_microbench();
+#endif
   extern uint64_t g_softmax_prof[3];
   printf("SOFTMAX phases: tables=%lu max+sum=%lu output=%lu\n", (unsigned long)g_softmax_prof[0],
          (unsigned long)g_softmax_prof[1], (unsigned long)g_softmax_prof[2]);
