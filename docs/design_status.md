@@ -22,6 +22,7 @@
 | Day 5：時脈 65 → **70 MHz**（CPU / NPU timing 修正） | ✅ | board **5/5 PASS**；5 筆 **512.2 M cycles、7.316 s**（−6.7%；cycles +0.55%）；Vivado **WNS +0.019 ns、WHS +0.016 ns**，見 §3.5、§6.6 |
 | Day 5：Attention 等價簡化（常數 scale 的層跳過 Q/K/QKᵀ，P、PV、FC_O 只算一列） | ✅ | board **5/5 PASS**；5 筆 **434.2 M cycles、6.202 s @70 MHz**（−15.2%）；只改軟體，見 §3.6、§6.7 |
 | Day 5（續）：MEAN 的 row sum 上 NPU（copy engine 的 RUN_SUM 模式） | ✅ | board **5/5 PASS**；5 筆 **472.3 M cycles、6.746 s @70 MHz**（−7.8%）；Vivado **WNS +0.023 ns、WHS +0.006 ns**，見 §3.7、§6.8 |
+| Day 5（合併）：Attention 等價簡化 + MEAN RUN_SUM | ✅ | board **5/5 PASS**；5 筆 **393.4 M cycles、5.621 s @70 MHz**（相對 70 MHz 基準 −23.2%，相對只有 attention 簡化 −9.4%），見 §6.9 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -324,6 +325,12 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 
 * 正式 build：**5/5 PASS，472,262,065 cycles，6.746 s @70 MHz**；每筆 94.42–94.55 M（之前 102.4–102.5 M）。
 * 每筆少約 8 M cycles，也就是每次 MEAN 少約 235 K（原本約 500 K）。剩下的主要是 CPU 的 float finalize（125 rows）與 64 KB 的 cache clean。
+
+### 6.9 Day 5（合併）：Attention 等價簡化 + MEAN（board，70 MHz）
+
+* 正式 build（`79cbd52`，RUN_SUM bitstream）：**5/5 PASS，393,441,466 cycles，5.621 s @70 MHz**；每筆 78.64–78.80 M。兩項優化的節省大致相加：attention 簡化約 −78 M，MEAN 約 −40 M。
+* 對照：只有 attention 簡化的軟體在同一個 bitstream 上 5/5 PASS、434,203,663 cycles，與舊 bitstream 的 434,181,753 幾乎相同，表示 RUN_SUM 的硬體改動不影響其他路徑。
+* ⚠️ **Build 陷阱**：`Platform/sw/Makefile` 只在 build 目錄第一次建立時把 `tflite-micro/` 複製到 `Platform/build/sw/src`（`$(TFLM_SRC_STAMP)` 規則的 `if [ ! -d ... ]`），之後改 `tflite-micro/` 底下的 kernel 不會同步。第一次合併時在舊的 build 目錄增量編譯，`fully_connected.cc` / `add.cc` / `reshape.cc` 仍是 attention 簡化之前的版本：Q/K FC 沒跳過（+20 M cycles），FC_O 只算 row 0 卻沒有複製到其他 row，結果 **0/5 FAIL**。**改過 `tflite-micro/` 之後先 `rm -rf Platform/build/sw` 再 build。** 助教 clone 後是全新 build，不受影響。
 
 ## 7. 下一步優化（供分工討論）
 
