@@ -1,4 +1,4 @@
-# BERT-Medium NPU — 設計與進度（2026-12-21，Day 3：硬體 element-wise / softmax engine、GEMM 任意對齊、GEMM posted writes）
+# BERT-Medium NPU — 設計與進度（2026-12-21，Day 3：硬體 element-wise / softmax engine、GEMM 任意對齊、GEMM posted writes、strided copy engine）
 
 > 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
 
@@ -18,6 +18,7 @@
 | Day 3：NPU 加入 element-wise engine、softmax row engine，PE 乘法器改用 DSP | ✅ | board **5/5 PASS**；每筆 **約 0.151 B cycles**（0.487 B → 0.151 B，約 3.2 倍；5 筆 11.60 s）；Vivado timing **MET**（WNS +0.088 ns、WHS +0.014 ns），見 §3.1、§6.3 |
 | Day 3（續）：GEMM 直接讀寫任意 byte 對齊的 A / B / C（不再複製） | ✅ | board **5/5 PASS**；每筆 **約 0.126 B cycles**（5 筆 628.4 M cycles、**9.67 s**）；Vivado **WNS +0.139 ns、WHS +0.008 ns**，見 §3.2、§6.3 |
 | Day 4：GEMM writer 改成 posted writes（不等每段的 B response） | ✅ | board **5/5 PASS**；5 筆 **593.8 M cycles、9.13 s**（−5.5%）；BMM 每次 RUN 約 3 倍快；Vivado **WNS +0.255 ns、WHS +0.009 ns**，見 §3.3、§6.4 |
+| Day 4（續）：NPU 加入 strided copy engine（TRANSPOSE、RESHAPE） | ✅ | board **5/5 PASS**；5 筆 **509.4 M cycles、7.84 s**（−14.2%）；TRANSPOSE 74.5 M → 10.5 M、RESHAPE 29.0 M → 10.0 M；Vivado **WNS +0.175 ns、WHS +0.014 ns**，見 §3.4、§6.5 |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -92,6 +93,16 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **板上寫回應延遲**：用改之前的 microbench（QKᵀ 85.2 K cycles）對照 sim 的延遲掃描，約 **34 cycles**。
 * **驗證**：testbench 的 B response 改成可以多筆同時在途（原本是排隊依序倒數）；seeds 1 / 7 / 99 / 4242（隨機延遲）與 5 / 11（blat 40）、12345（rlat 25、blat 60）全部 813 PASS、0 個協定錯誤。
 * **成本**：NPU 7,713 → 7,720 LUT；WNS +0.255 ns、WHS +0.009 ns。
+
+### 3.4 Day 4（續）：strided copy engine `NPU_CP`（funct3 = 6）
+
+* **用途**：attention 的 head split / merge（TRANSPOSE `[125,8,64] ⇄ [8,125,64]`，每筆 32 次）和 RESHAPE（64,000 bytes 的整塊複製，每筆 32 次）。之前 TRANSPOSE 在 CPU 上一次複製 64 bytes（約 7 cycles/byte），RESHAPE 借用 EW engine（約 2.8 cycles/byte）。
+* **指令**：讀和寫各自描述成「rows 列、每列 len bytes、列距 pitch」：funct7 0 = src / dst、1 = len_r / rows_r、2 = len_w / rows_w、3 = pitch_r / pitch_w、7 = RUN；兩邊總長要相同。driver 會把列距等於列長的一邊合併成一列，所以 head split 是讀 125 列 × 64 bytes（列距 512）、寫 1 列 8,000 bytes，head merge 反過來。
+* **硬體**（`NPU.v` 的 `NPU_CP` module）：讀、寫兩個位址產生器各自把列切成 ≤ 64 beats、不跨 4 KiB 的 INCR burst，中間是 256 words 的 FIFO（distributed RAM）。讀 burst 只有在 FIFO 有空間放下整段時才送 AR（所以 RREADY 一直是 1）；寫 burst 只有在整段資料都進了 FIFO 才送 AW（W 中間不會斷）；寫入和 GEMM 一樣是 posted writes，RUN 要等所有 B 回來才結束。只支援 4-byte 對齊（BERT 的 tensor 都是），不符合規則時 driver 回傳 false，由 CPU 接手。
+* **軟體**：`Platform/sw/project/npu_cp.{h,cc}`。`fast_ops::TransposeInt8Impl` 挑最外面幾維中最大的一維當 engine 的列（BERT 是 125），其餘維度在 CPU 上迴圈（每次 TRANSPOSE 8 個 RUN）；cache 維護每個 op 只做一次（clean 整個輸入、flush 整個輸出）。`fast_ops::CopyBytes`（RESHAPE）≥ 4 KiB 時改走這個 engine。
+* **SoC 限制**：block design 裡 SmartConnect 的 `NUM_READ_OUTSTANDING` / `NUM_WRITE_OUTSTANDING` 都是 2（不能改）。testbench 加了 `NPU_MAXR` / `NPU_MAXW` 模擬這個限制；但 posted-write 版本在板上的 QKᵀ（27.1 K cycles）比 `NPU_MAXW=2` 的模擬（45 K）快很多，所以板上實際接受的寫入數應該不只 2。讀取最差情況（rlat 45、只能 2 筆）下 head split 一個 tensor 約 46 K cycles。
+* **RTL sim**（0% stall，rlat 15、blat 34）：RESHAPE 64,000 bytes 16.9 K cycles（3.79 B/cycle）；head split 8 個 head 17.8 K、merge 19.6 K（含 config 指令）。
+* **成本**：SoC LUT 36,427 → 37,197（+770）；WNS +0.175 ns、WHS +0.014 ns。
 
 ## 4. 驗證
 
@@ -194,6 +205,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 | + RESHAPE 走 EW engine 複製 | 754 M | 11.60 s | RESHAPE 58 M → 29 M（profile build） |
 | + GEMM 直接讀寫任意對齊的 A / B / C（§3.2）、`.sbss` token 修正 | **628 M** | **9.67 s** | BMM 172 M → 82 M（copy_in / copy_out 87 M → 0） |
 | + GEMM posted writes（§3.3，Day 4） | **594 M** | **9.13 s** | BMM 82.5 M → 58.3 M、FC 156.9 M → 146.6 M（profile build） |
+| + strided copy engine：TRANSPOSE、RESHAPE（§3.4，Day 4） | **509 M** | **7.84 s** | TRANSPOSE 74.5 M → 10.5 M、RESHAPE 29.0 M → 10.0 M（profile build） |
 
 * **正確性**：最後一版 5/5 PASS（628,295,869 cycles，每筆約 125.7 M；兩次 build 結果 628.39 M / 628.30 M）。Vivado：**WNS +0.139 ns、WHS +0.008 ns**；LUT 36,388（57.4%）、DSP 151 / 240、BRAM tile 94。NPU 本身 7.7 K LUT、147 DSP。
   * 754 M 那一版（GEMM 還要求對齊）：WNS +0.088 ns、WHS +0.014 ns，LUT 35,948（56.7%）、DSP 150；**從乾淨 clone + patch 重新合成並上板也是 5/5、754.05 M**。
@@ -249,27 +261,40 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **BMM 剩下的時間大多不在 NPU**：BMM 的 GEMM RUN 合計 13.3 M、cache walk 7.7 M，其餘約 36 M 是 `batch_matmul.cc` 在 CPU 上把 PV 的 V 轉置（`adj_y = 0`；op 23 QKᵀ 1.72 M vs op 31 PV 5.83 M，5 筆合計）。`fast_ops::TransposeLast2Int8` 目前一次寫一個 byte、每次跳 125 bytes，約 14 cycles/byte。
 * ⚠️ profile 用的計數器也踩到 `.sbss`：第一版的 `static int s_nshapes = 0` 被放進 `.sbss`，初值不是 0，板子在第一次推論就卡住。改成把計數與表格放進同一個 struct（> 8 bytes，進 `.bss`）。
 
+### 6.5 Day 4（續）：strided copy engine（board，65 MHz）
+
+* 正式 build：**5/5 PASS，509,354,467 cycles（7.84 s）**，每筆約 101.9 M。
+* profile build：5/5 PASS，512.0 M（之前 601.2 M）。5 筆共 320 個 op、1,440 個 RUN（160 個 TRANSPOSE × 8 + 160 個 RESHAPE）、19.4 MiB，0 reject。
+
+| Op（5 筆合計） | posted writes 版本 | + copy engine | 每次 |
+|---|---:|---:|---:|
+| TRANSPOSE（160 次） | 74.5 M | **10.5 M** | 466 K → 65 K |
+| RESHAPE（165 次） | 29.0 M | **10.0 M** | 176 K → 61 K |
+
+* 每次約 60 K cycles 裡，engine 本身約 17–30 K（RTL sim），其餘主要是兩段 64 KB 的 cache walk（約 4,000 條 `cbo` 指令）。
+* profile 排序變成：FC 28.7%、**MEAN 16.4%（83.8 M，沒變過）**、ADD 13.8%、BMM 11.2%、MUL 10.4%、SOFTMAX 6.5%。
+
 ## 7. 下一步優化（供分工討論）
 
 Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
 
 | 方向 | 預期效益 | 難度 | 依據 |
 |---|---|---|---|
-| **Day 4 profile：attention 的資料搬移**（TRANSPOSE 74.5 M + RESHAPE 28.9 M + BMM 內的 V 轉置約 36 M，合計約 23%）：先把 `TransposeLast2Int8` 改成 4×4 word 區塊轉置；再做 NPU 2D strided copy 處理 head split / merge 的 64-byte 區塊與 RESHAPE | 軟體約 20–25 M；strided copy 最多約 100 M | 低（軟體）/ 中（硬體） | §6.4 |
+| **MEAN**（LayerNorm 的 row 平均，Day 4 profile 83.8 M，16.4%）：做成 EW 的 row reduction 模式，或先檢查 CPU 版本 | 最多約 80 M | 中 | §6.5 |
+| **BMM 內的 V 轉置**（PV 的 `adj_y = 0`，CPU 上約 36 M）：`TransposeLast2Int8` 改成 4×4 word 區塊轉置 | 約 20–25 M | 低 | §6.4 |
+| ~~attention 的 TRANSPOSE / RESHAPE 改 NPU strided copy~~ | Day 4 完成：103.5 M → 20.5 M | — | §3.4、§6.5 |
 | EW engine 把讀 / 算 / 寫重疊（chunk 雙緩衝）、一次處理一個 word | ADD/MUL/SUB/SQDIFF 合計約 25%（628 M 版本）；EW 相關 op（含 RESHAPE）板上 185.9 M cycles / 57.0 M 元素 ≈ 3.3 cycles/元素（含 driver 與建表），RTL sim 約 1.7 | 中 | §6.3 |
-| MEAN（LayerNorm 的 row 平均）做成 EW 的 row reduction 模式 | 約 13% | 中 | §6.3 |
-| TRANSPOSE（head split / merge）改成 NPU 的 2D strided DMA | 約 12% | 中 | §6.3 |
 | FC：PE 陣列加大（例如 TN 8 → 16） | FC 約 25%，已接近 128 MAC/cycle 上限 | 高：DSP 已用 151 / 240，加倍要 +128 DSP，放不下；要部分乘法器改回 LUT（LUT 57%，之前 LUT 多時 timing 就失敗過） | §3.1 |
 | 時脈往上（70 MHz） | 全部線性變快 | **高**：65 MHz 的 WNS 只有 +0.139 ns，最差路徑在 template CPU（EX/MEM forwarding → `pc_reg` / `inst_queue` CE，18–19 級 logic），70 MHz 要再擠出約 1.1 ns，需要改 CPU pipeline | §6.3 timing report |
 | LN 鏈融合，逐 row 執行 | 只省記憶體流量 | 中高 | 助教允許 kernel fusion |
 
 ## 8. 修改的檔案（README 要給助教看）
 
-* `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`）。
+* `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`），並加上 strided copy engine `NPU_CP`（funct3 = 6）。
 * `tflite-micro/.../reference/fully_connected.h`：新增 `FullyConnectedInt8Npu`，**必改**。
 * `tflite-micro/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。
 * `tflite-micro/.../micro/kernels/fully_connected.cc`：int8 路由到 NPU 版本。屬於「與模型相關的 TFLM op 檔」；原 reference 版本在 `integer_ops/` 下，不在必改清單內，所以需要這行路由。
-* `Platform/sw/project/npu_gemm.{h,cc}`、`npu_ew.{h,cc}`、`npu_sm.{h,cc}`：三個 engine 的 driver。
+* `Platform/sw/project/npu_gemm.{h,cc}`、`npu_ew.{h,cc}`、`npu_sm.{h,cc}`、`npu_cp.{h,cc}`：四個 engine 的 driver。
 * `Platform/sw/project/fast_ops.{h,cc}`、`cls_skip.{h,cc}`：CPU 快速路徑（會優先呼叫 EW / SM engine）和 [CLS] 跳過。
 * `tflite-micro/.../micro/kernels/{add,sub,mul_common,squared_difference,reduce_common,softmax,elementwise,reshape}.cc`、`Platform/sw/tflm_patches/.../{transpose,batch_matmul}.cc`：hook 進 `fast_ops` / `cls_skip`（每個 kernel 開一個 `cls_skip::NodeScope`，完整清單見 README）。
 * `Platform/sw/app/tflm_runner.cc`：`AllocateTensors()` 之後呼叫一次 `cls_skip::Plan(model)`（不計時）。`tflite-micro/.../micro/micro_graph.cc` 已還原成 upstream（0 diff）。

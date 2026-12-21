@@ -34,7 +34,7 @@ TFLM_SRCS = $(shell find $(SRC)/tensorflow -name '*.cc' | grep -vE '_test.cc|_te
             $(SRC)/third_party/fft2d/fft4g.c
 TFLM_OBJS = $(patsubst $(SRC)/%,$(OBJ)/%.o,$(TFLM_SRCS))
 APP_SRCS  = $(SW)/app/model_io.cc $(SW)/project/tflm_ops.cc $(SW)/models/bert_stream_fe_profile.cc \
-            $(SW)/project/npu_gemm.cc $(SW)/project/npu_ew.cc $(SW)/project/npu_sm.cc $(SW)/project/fast_ops.cc $(SW)/project/cls_skip.cc host_main.cc npu_model.cc model_blob.S
+            $(SW)/project/npu_gemm.cc $(SW)/project/npu_ew.cc $(SW)/project/npu_cp.cc $(SW)/project/npu_sm.cc $(SW)/project/fast_ops.cc $(SW)/project/cls_skip.cc host_main.cc npu_model.cc model_blob.S
 APP_OBJS  = $(patsubst %,$(OBJ)/app/%.o,$(notdir $(APP_SRCS)))
 
 all: sync

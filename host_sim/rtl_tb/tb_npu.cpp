@@ -32,6 +32,7 @@ static std::deque<uint64_t> bq;  // pending B responses (cycle at which BVALID m
 // Perf mode: fixed DDR latencies (cycles from AR to first R, from WLAST to B)
 // instead of the random ones; -1 = random. AXI channel activity counters.
 static int rlat = -1, blat = -1;
+static int maxr = 0, maxw = 0;   // > 0: outstanding read / write bursts the slave accepts (board SmartConnect: 2)
 static uint64_t n_ar = 0, n_aw = 0, cyc_rbusy = 0, cyc_wbusy = 0;
 static long errors = 0;
 
@@ -47,7 +48,7 @@ static void wr32(uint32_t a, uint32_t v) {
 static void tick() {
   // ---- drive slave outputs for this cycle (based on state) ----
   bool stall = (int)(rnd() % 100) < stall_pct;
-  dut->M_AXI_ARREADY = !stall;
+  dut->M_AXI_ARREADY = !stall && !(maxr > 0 && (int)rq.size() >= maxr);
   dut->M_AXI_RVALID = 0; dut->M_AXI_RLAST = 0;
   if (!rq.empty() && rq.front().delay <= 0 && (int)(rnd() % 100) >= stall_pct) {
     RBurst& b = rq.front();
@@ -55,7 +56,8 @@ static void tick() {
     dut->M_AXI_RDATA = rd32(b.addr + 4 * r_beat);
     dut->M_AXI_RLAST = (r_beat == b.beats - 1);
   }
-  dut->M_AXI_AWREADY = (int)(rnd() % 100) >= stall_pct;
+  dut->M_AXI_AWREADY = (int)(rnd() % 100) >= stall_pct &&
+                       !(maxw > 0 && (int)(wq.size() + bq.size()) >= maxw);
   dut->M_AXI_WREADY = !wq.empty() && (int)(rnd() % 100) >= stall_pct;
   dut->M_AXI_BVALID = !bq.empty() && bq.front() <= cyc;   // pipelined write path
   dut->M_AXI_BRESP = 0;
@@ -243,6 +245,81 @@ static bool run_ew_case(const EwCase& c, const char* name, bool verbose) {
   return bad == 0;
 }
 
+// ---- strided copy engine (funct3 = 6) ----
+// read: rows_r rows of lr bytes at pitch pr from src; write: rows_w rows of lw
+// bytes at pitch pw to dst; lr * rows_r == lw * rows_w.
+static bool cp_run(uint32_t src, uint32_t dst, int lr, int rr, int pr, int lw, int rw, int pw,
+                   const char* name, bool verbose) {
+  std::vector<uint8_t> stream;
+  for (int i = 0; i < rr; ++i)
+    for (int b = 0; b < lr; ++b) stream.push_back(mem[src - BASE + (uint32_t)i * pr + b]);
+  std::vector<uint8_t> gold(mem);
+  size_t k = 0;
+  for (int j = 0; j < rw; ++j)
+    for (int b = 0; b < lw; ++b) gold[dst - BASE + (uint32_t)j * pw + b] = stream[k++];
+  long e0 = errors;
+  op(6, 0, src, dst);
+  op(6, 1, lr, rr);
+  op(6, 2, lw, rw);
+  op(6, 3, pr, pw);
+  uint64_t a0 = n_ar, w0 = n_aw, t0 = cyc;
+  op(6, 7, 0, 0);
+  uint64_t dt = cyc - t0;
+  bool ok = (mem == gold) && errors == e0;
+  if (verbose)
+    printf("%s %-26s bytes=%d cycles=%llu (%.2f B/cyc) AR=%llu AW=%llu %s\n",
+           perf_mode ? "perf" : "  ", name, lr * rr, (unsigned long long)dt,
+           (double)lr * rr / dt, (unsigned long long)(n_ar - a0),
+           (unsigned long long)(n_aw - w0), ok ? "PASS" : "FAIL");
+  if (!ok && !verbose && !perf_mode) {
+    size_t bad = 0;
+    while (bad < mem.size() && mem[bad] == gold[bad]) ++bad;
+    printf("  %s FAIL lr=%d rr=%d pr=%d lw=%d rw=%d pw=%d src=%08x dst=%08x first diff at %08x\n",
+           name, lr, rr, pr, lw, rw, pw, src, dst, (unsigned)(BASE + bad));
+  }
+  return ok;
+}
+static bool run_cp_random(int t) {
+  int lrw, rr, lww, rw;
+  do {
+    lrw = 1 + rnd() % (rnd() % 4 == 0 ? 1500 : 40);
+    rr = 1 + rnd() % (rnd() % 4 == 0 ? 300 : 20);
+  } while (lrw * rr > 60000);
+  const int T = lrw * rr;                     // words
+  std::vector<int> div;
+  for (int d = 1; d <= T; ++d) if (T % d == 0) div.push_back(d);
+  lww = div[rnd() % div.size()]; rw = T / lww;
+  const int pr = 4 * (lrw + (rnd() % 3 ? (int)(rnd() % 40) : 0));
+  const int pw = 4 * (lww + (rnd() % 3 ? (int)(rnd() % 40) : 0));
+  const uint32_t sbytes = (uint32_t)pr * (rr - 1) + 4 * lrw;
+  const uint32_t dbytes = (uint32_t)pw * (rw - 1) + 4 * lww;
+  alloc_ptr = BASE + 0x10000 + 4 * (rnd() % 1024);
+  uint32_t src = alloc(sbytes, 4);
+  uint32_t dst = alloc(dbytes + 4 * (rnd() % 1024) + 16, 4) + 4 * (rnd() % 4);
+  for (uint32_t i = src - BASE; i < dst - BASE + dbytes + 64; ++i) mem[i] = rnd();
+  char nm[32]; snprintf(nm, sizeof nm, "cp random#%d", t);
+  return cp_run(src, dst, 4 * lrw, rr, pr, 4 * lww, rw, pw, nm, false);
+}
+// BERT data movement: head split / merge of [125,8,64] and a 64000-byte RESHAPE
+static bool run_cp_bert(bool verbose) {
+  bool ok = true;
+  alloc_ptr = BASE + 0x40000;
+  uint32_t a = alloc(64000, 16), b = alloc(64000, 16);
+  for (uint32_t i = a - BASE; i < a - BASE + 64000; ++i) mem[i] = rnd();
+  uint64_t t0 = cyc;
+  for (int h = 0; h < 8; ++h)  // [125,8,64] -> [8,125,64]
+    ok &= cp_run(a + 64 * h, b + 8000 * h, 64, 125, 512, 8000, 1, 8000, "CP head split (1 head)", verbose && h == 0);
+  uint64_t t_split = cyc - t0; t0 = cyc;
+  for (int h = 0; h < 8; ++h)  // [8,125,64] -> [125,8,64]
+    ok &= cp_run(b + 8000 * h, a + 64 * h, 8000, 1, 8000, 64, 125, 512, "CP head merge (1 head)", verbose && h == 0);
+  uint64_t t_merge = cyc - t0;
+  ok &= cp_run(a, b, 64000, 1, 64000, 64000, 1, 64000, "CP reshape 64000", verbose);
+  if (verbose || perf_mode)
+    printf("%s CP transpose 8 heads incl. config: split=%llu merge=%llu cycles\n",
+           perf_mode ? "perf" : "  ", (unsigned long long)t_split, (unsigned long long)t_merge);
+  return ok;
+}
+
 // ---- softmax row engine (funct3 = 5) ----
 static int32_t sm_acc[256], sm_exp[256];
 static void sm_tables(int kind) {
@@ -361,6 +438,8 @@ int main(int argc, char** argv) {
   // Optional fixed DDR latencies (all modes): NPU_RLAT / NPU_BLAT cycles.
   if (getenv("NPU_RLAT")) rlat = atoi(getenv("NPU_RLAT"));
   if (getenv("NPU_BLAT")) blat = atoi(getenv("NPU_BLAT"));
+  if (getenv("NPU_MAXR")) maxr = atoi(getenv("NPU_MAXR"));
+  if (getenv("NPU_MAXW")) maxw = atoi(getenv("NPU_MAXW"));
   if (argc > 3 && strcmp(argv[3], "perf") == 0) {
     // Perf mode: the shapes of the on-board microbench (npu_gemm_microbench),
     // no stalls, fixed latencies from NPU_RLAT / NPU_BLAT.
@@ -372,7 +451,7 @@ int main(int argc, char** argv) {
         {"n512", 125, 512, 64, 512},      {"n8", 125, 8, 64, 8},
         {"fc512", 125, 512, 512, 512},
     };
-    bool ok = true;
+    bool ok = run_cp_bert(true);
     for (auto& x : sh) {
       const int Np = (x.N + 7) / 8 * 8;
       Case c{x.M, Np, x.K, x.K, x.K, x.ldc, 3, -2, -3, -128, 127, 1518500250, -9, false};
@@ -511,6 +590,15 @@ int main(int argc, char** argv) {
   if (run_sm_rows("SM BERT 1000x125", 1000, 125, true)) sm_pass++; else sm_fail++;
   if (run_sm_rows("SM 8x1020", 8, 1020, true)) sm_pass++; else sm_fail++;
   pass += sm_pass; fail += sm_fail;
+  // ---- strided copy engine ----
+  stall_pct = 30;
+  int cp_pass = 0, cp_fail = 0;
+  for (int t = 0; t < ncases; ++t) { if (run_cp_random(t)) cp_pass++; else cp_fail++; }
+  printf("cp random cases: %d PASS, %d FAIL\n", cp_pass, cp_fail);
+  if (run_cp_bert(true)) cp_pass++; else cp_fail++;
+  stall_pct = 0;
+  if (run_cp_bert(true)) cp_pass++; else cp_fail++;
+  pass += cp_pass; fail += cp_fail;
   printf("\nTOTAL: %d PASS, %d FAIL, protocol errors=%ld\n", pass, fail, errors);
   delete dut;
   return (fail || errors) ? 1 : 0;

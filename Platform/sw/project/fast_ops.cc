@@ -8,6 +8,7 @@
 #include "fast_ops.h"
 
 #include "cls_skip.h"
+#include "npu_cp.h"
 #include "npu_ew.h"
 #include "npu_sm.h"
 #if NPU_OP_PROFILE
@@ -1299,14 +1300,10 @@ bool SoftmaxInt8(const tflite::SoftmaxParams& p, const RuntimeShape& in_shape,
 
 // ---------------------------------------------------------------------------
 void CopyBytes(void* dst, const void* src, uint32_t n) {
-#if !defined(NPU_EW_COPY_DISABLE)
-  // Large aligned copies (RESHAPE: 64 KB) on the element-wise engine: about
-  // 2x fewer cycles than the CPU's cache line fills and write-backs.
-  const uintptr_t da = reinterpret_cast<uintptr_t>(dst), sa = reinterpret_cast<uintptr_t>(src);
-  if (n >= 4096 && (n & 3) == 0 && n <= 0xFFFFFF && (da + n <= sa || sa + n <= da) &&
-      npu_ew_copy(static_cast<int8_t*>(dst), static_cast<const int8_t*>(src),
-                  static_cast<int>(n)))
-    return;
+#if !defined(NPU_CP_DISABLE)
+  // Large aligned copies (RESHAPE: 64 KB) on the NPU strided copy engine
+  // (npu_cp.h): streams at close to 4 bytes/cycle, no CPU cache traffic.
+  if (n >= 4096 && npu_cp_copy(dst, src, n)) return;
 #endif
   uint8_t* d = static_cast<uint8_t*>(dst);
   const uint8_t* s = static_cast<const uint8_t*>(src);
@@ -1331,6 +1328,51 @@ void CopyBytes(void* dst, const void* src, uint32_t n) {
   while (n--) *d++ = *s++;
 }
 
+#if !defined(NPU_CP_DISABLE)
+// TRANSPOSE on the NPU copy engine. Output axis k has extent ext[k] and input
+// stride st[k]; the innermost axis is a contiguous run on both sides. The
+// outer axis with the most entries becomes the engine's row axis (one RUN
+// copies ext[ra] runs), the remaining outer axes are looped here. BERT's
+// head split [125,8,64] -> [8,125,64]: 8 RUNs of 125 rows of 64 bytes.
+static bool TransposeNpu(const int* ext, const int* st, int nd, const int8_t* in,
+                         int8_t* out) {
+  const uint32_t run = static_cast<uint32_t>(ext[nd - 1]);
+  uint32_t total = run;
+  for (int k = 0; k < nd - 1; ++k) total *= static_cast<uint32_t>(ext[k]);
+  if (nd < 2 || total < 4096 || (run & 3)) return false;
+  const uintptr_t ia = reinterpret_cast<uintptr_t>(in), oa = reinterpret_cast<uintptr_t>(out);
+  if (!(ia + total <= oa || oa + total <= ia)) return false;
+  int ost[6];
+  ost[nd - 1] = 1;
+  for (int k = nd - 2; k >= 0; --k) ost[k] = ost[k + 1] * ext[k + 1];
+  int ra = -1;
+  for (int k = 0; k < nd - 1; ++k)
+    if (ext[k] > 1 && (ra < 0 || ext[k] > ext[ra])) ra = k;
+  const uint32_t rows = ra < 0 ? 1u : static_cast<uint32_t>(ext[ra]);
+  const uint32_t sp = ra < 0 ? run : static_cast<uint32_t>(st[ra]);
+  const uint32_t dp = ra < 0 ? run : static_cast<uint32_t>(ost[ra]);
+  const uint32_t nruns = total / (run * rows);
+  if (nruns > 256 || !npu_cp_ok(out, in, run, rows, sp, dp)) return false;
+  npu_cp_cache(in, total, out, total);
+  int idx[6] = {0, 0, 0, 0, 0, 0};
+  uint32_t so = 0, d_o = 0;
+  for (uint32_t r = 0; r < nruns; ++r) {
+    npu_cp_run(out + d_o, in + so, run, rows, sp, dp);
+    for (int k = nd - 2; k >= 0; --k) {  // odometer over the other outer axes
+      if (k == ra) continue;
+      so += st[k];
+      d_o += ost[k];
+      if (++idx[k] < ext[k]) break;
+      so -= st[k] * ext[k];
+      d_o -= ost[k] * ext[k];
+      idx[k] = 0;
+    }
+  }
+  g_npu_cp_stats.kbytes += total >> 10;
+  return true;
+}
+#endif
+
 static bool TransposeInt8Impl(const tflite::TransposeParams& p,
                               const RuntimeShape& in_shape, const int8_t* in,
                               const RuntimeShape& out_shape, int8_t* out) {
@@ -1353,6 +1395,9 @@ static bool TransposeInt8Impl(const tflite::TransposeParams& p,
     if (ext[k] != in_shape.Dims(p.perm[k])) return false;
     st[k] = in_stride[p.perm[k]];
   }
+#if !defined(NPU_CP_DISABLE)
+  if (TransposeNpu(ext, st, nd, in, out)) return true;
+#endif
   const uint32_t run = static_cast<uint32_t>(ext[nd - 1]);
   const int outer = nd - 1;
   int idx[6] = {0, 0, 0, 0, 0, 0};

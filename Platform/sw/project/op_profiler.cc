@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "cls_skip.h"
+#include "npu_cp.h"
 #include "npu_ew.h"
 #include "npu_sm.h"
 #include "npu_gemm.h"
@@ -65,4 +66,7 @@ void OpProfiler::Print() const {
          (unsigned)g_npu_sm_stats.rows, (unsigned)g_npu_sm_stats.cpu_rows);
   printf("NPU EW calls=%u rejects=%u elems=%lu\n", (unsigned)g_npu_ew_stats.calls,
          (unsigned)g_npu_ew_stats.rejects, (unsigned long)g_npu_ew_stats.elems);
+  printf("NPU CP ops=%u runs=%u rejects=%u KiB=%u\n", (unsigned)g_npu_cp_stats.ops,
+         (unsigned)g_npu_cp_stats.runs, (unsigned)g_npu_cp_stats.rejects,
+         (unsigned)g_npu_cp_stats.kbytes);
 }

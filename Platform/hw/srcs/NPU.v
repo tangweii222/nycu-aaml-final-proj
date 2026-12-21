@@ -115,6 +115,7 @@ module NPU #(
     localparam [2:0] FUNCT3_GEMM = 3'd3;
     localparam [2:0] FUNCT3_EW   = 3'd4;
     localparam [2:0] FUNCT3_SM   = 3'd5;
+    localparam [2:0] FUNCT3_CP   = 3'd6;
     // GEMM-engine AXI drive (muxed with the element-wise engine below)
     reg [31:0] g_awaddr, g_wdata, g_araddr;
     reg        g_awvalid, g_wlast, g_wvalid, g_arvalid;
@@ -173,6 +174,8 @@ module NPU #(
     reg sm_running;    // softmax command in progress
     wire sm_done;
     wire [31:0] sm_result;
+    reg cp_running;    // strided copy RUN in progress
+    wire cp_done;
     reg run_pulse;     // 1-cycle kick to the engines
 
     wire all_done;
@@ -184,6 +187,7 @@ module NPU #(
             running   <= 1'b0;
             ew_running <= 1'b0;
             sm_running <= 1'b0;
+            cp_running <= 1'b0;
             run_pulse <= 1'b0;
             cfg_a <= 0; cfg_lda <= 0; cfg_b <= 0; cfg_ldb <= 0;
             cfg_c <= 0; cfg_ldc <= 0; cfg_bias <= 0;
@@ -210,6 +214,12 @@ module NPU #(
                 if (sm_done) begin
                     sm_running <= 1'b0;
                     NPU_out    <= sm_result;
+                    NPU_done   <= 1'b1;
+                end
+            end else if (cp_running) begin
+                if (cp_done) begin
+                    cp_running <= 1'b0;
+                    NPU_out    <= 32'd0;
                     NPU_done   <= 1'b1;
                 end
             end else if (NPU_start) begin
@@ -247,6 +257,9 @@ module NPU #(
                     else NPU_done <= 1'b1;                           // config write
                 end else if (funct3_i[2:0] == FUNCT3_SM) begin
                     sm_running <= 1'b1;                              // every SM command
+                end else if (funct3_i[2:0] == FUNCT3_CP) begin
+                    if (funct7_i[2:0] == 3'd7) cp_running <= 1'b1;   // RUN
+                    else NPU_done <= 1'b1;                           // config write
                 end else if (funct3_i[2:0] == 3'd0) begin
                     // template example op kept for platform tests
                     NPU_out  <= rs1_i + rs2_i + funct7_i;
@@ -938,8 +951,10 @@ module NPU #(
     // engine runs at a time (the CPU blocks on RUN), so a plain mux on
     // ew_running selects the driver; the idle engine keeps its VALIDs low.
     // ------------------------------------------------------------------
-    wire ew_cmd   = NPU_start && !running && !ew_running && !sm_running && (funct3_i[2:0] == FUNCT3_EW);
-    wire sm_cmd   = NPU_start && !running && !ew_running && !sm_running && (funct3_i[2:0] == FUNCT3_SM);
+    wire idle_cmd = NPU_start && !running && !ew_running && !sm_running && !cp_running;
+    wire ew_cmd   = idle_cmd && (funct3_i[2:0] == FUNCT3_EW);
+    wire sm_cmd   = idle_cmd && (funct3_i[2:0] == FUNCT3_SM);
+    wire cp_cmd   = idle_cmd && (funct3_i[2:0] == FUNCT3_CP);
     wire [31:0] e_araddr, e_awaddr, e_wdata;
     wire [7:0]  e_arlen, e_awlen;
     wire        e_arvalid, e_rready, e_awvalid, e_wlast, e_wvalid;
@@ -969,17 +984,32 @@ module NPU #(
         .wdata(s_wdata), .wstrb(s_wstrb), .wlast(s_wlast), .wvalid(s_wvalid), .wready(M_AXI_WREADY),
         .bvalid(M_AXI_BVALID)
     );
-    assign M_AXI_ARADDR  = ew_running ? e_araddr  : sm_running ? s_araddr  : g_araddr;
-    assign M_AXI_ARLEN   = ew_running ? e_arlen   : sm_running ? s_arlen   : ar_len_r;
-    assign M_AXI_ARVALID = ew_running ? e_arvalid : sm_running ? s_arvalid : g_arvalid;
-    assign M_AXI_RREADY  = ew_running ? e_rready  : sm_running ? s_rready  : g_rready;
-    assign M_AXI_AWADDR  = ew_running ? e_awaddr  : sm_running ? s_awaddr  : g_awaddr;
-    assign M_AXI_AWLEN   = ew_running ? e_awlen   : sm_running ? s_awlen   : g_awlen;
-    assign M_AXI_AWVALID = ew_running ? e_awvalid : sm_running ? s_awvalid : g_awvalid;
-    assign M_AXI_WDATA   = ew_running ? e_wdata   : sm_running ? s_wdata   : g_wdata;
-    assign M_AXI_WLAST   = ew_running ? e_wlast   : sm_running ? s_wlast   : g_wlast;
-    assign M_AXI_WVALID  = ew_running ? e_wvalid  : sm_running ? s_wvalid  : g_wvalid;
-    assign M_AXI_WSTRB   = ew_running ? 4'b1111 : sm_running ? s_wstrb : g_wstrb;
+    // strided copy engine (funct3 = 6)
+    wire [31:0] c_araddr, c_awaddr, c_wdata;
+    wire [7:0]  c_arlen, c_awlen;
+    wire        c_arvalid, c_rready, c_awvalid, c_wlast, c_wvalid;
+    NPU_CP u_cp (
+        .clk(clk), .rst_n(rst_n),
+        .cfg_we(cp_cmd && funct7_i[2:0] != 3'd7), .cfg_sel(funct7_i[2:0]),
+        .cfg_rs1(rs1_i), .cfg_rs2(rs2_i),
+        .start(cp_cmd && funct7_i[2:0] == 3'd7), .done(cp_done),
+        .araddr(c_araddr), .arlen(c_arlen), .arvalid(c_arvalid), .arready(M_AXI_ARREADY),
+        .rdata(M_AXI_RDATA), .rvalid(M_AXI_RVALID), .rready(c_rready),
+        .awaddr(c_awaddr), .awlen(c_awlen), .awvalid(c_awvalid), .awready(M_AXI_AWREADY),
+        .wdata(c_wdata), .wlast(c_wlast), .wvalid(c_wvalid), .wready(M_AXI_WREADY),
+        .bvalid(M_AXI_BVALID)
+    );
+    assign M_AXI_ARADDR  = cp_running ? c_araddr  : ew_running ? e_araddr  : sm_running ? s_araddr  : g_araddr;
+    assign M_AXI_ARLEN   = cp_running ? c_arlen   : ew_running ? e_arlen   : sm_running ? s_arlen   : ar_len_r;
+    assign M_AXI_ARVALID = cp_running ? c_arvalid : ew_running ? e_arvalid : sm_running ? s_arvalid : g_arvalid;
+    assign M_AXI_RREADY  = cp_running ? c_rready  : ew_running ? e_rready  : sm_running ? s_rready  : g_rready;
+    assign M_AXI_AWADDR  = cp_running ? c_awaddr  : ew_running ? e_awaddr  : sm_running ? s_awaddr  : g_awaddr;
+    assign M_AXI_AWLEN   = cp_running ? c_awlen   : ew_running ? e_awlen   : sm_running ? s_awlen   : g_awlen;
+    assign M_AXI_AWVALID = cp_running ? c_awvalid : ew_running ? e_awvalid : sm_running ? s_awvalid : g_awvalid;
+    assign M_AXI_WDATA   = cp_running ? c_wdata   : ew_running ? e_wdata   : sm_running ? s_wdata   : g_wdata;
+    assign M_AXI_WLAST   = cp_running ? c_wlast   : ew_running ? e_wlast   : sm_running ? s_wlast   : g_wlast;
+    assign M_AXI_WVALID  = cp_running ? c_wvalid  : ew_running ? e_wvalid  : sm_running ? s_wvalid  : g_wvalid;
+    assign M_AXI_WSTRB   = (cp_running || ew_running) ? 4'b1111 : sm_running ? s_wstrb : g_wstrb;
 
     // ------------------------------------------------------------------
     // Completion
@@ -1727,6 +1757,237 @@ module NPU_SM (
                 end
                 default: ws <= W_IDLE;
             endcase
+        end
+    end
+endmodule
+
+//////////////////////////////////////////////////////////////////////////////
+// NPU_CP: strided copy engine (CUSTOM-0 funct3 = 6) for TRANSPOSE / RESHAPE
+//
+// Streams T bytes in order from a read pattern to a write pattern:
+//   read : rows_r rows of len_r bytes, row i at src + i * pitch_r
+//   write: rows_w rows of len_w bytes, row j at dst + j * pitch_w
+//   T = len_r * rows_r = len_w * rows_w
+// e.g. one attention head of [125,8,64] -> [8,125,64]: read 125 rows of 64
+// bytes at pitch 512, write 1 row of 8000 bytes.
+// Each row is split into INCR bursts of <= 64 beats that never cross 4 KiB.
+// Words go through a 256-word FIFO; a read burst is issued only when the
+// FIFO has room for all of it (RREADY stays high), a write burst only when
+// all of its data is in the FIFO. Writes are posted (as in the GEMM writer):
+// RUN completes when every B response has arrived.
+//
+// Software contract (Platform/sw/project/npu_cp.h):
+//   funct7 0: rs1 = src, rs2 = dst
+//          1: rs1 = len_r (bytes), rs2 = rows_r
+//          2: rs1 = len_w (bytes), rs2 = rows_w
+//          3: rs1 = pitch_r, rs2 = pitch_w
+//          7: RUN (instruction completes when the copy is in DDR)
+// Rules: src, dst, lengths and pitches multiples of 4; 4 <= len < 2^24;
+// 1 <= rows < 2^16; len_r * rows_r == len_w * rows_w; source and destination
+// do not overlap. Cache coherence is handled in software.
+//////////////////////////////////////////////////////////////////////////////
+module NPU_CP (
+    input clk,
+    input rst_n,
+    input             cfg_we,
+    input      [2:0]  cfg_sel,
+    input      [31:0] cfg_rs1,
+    input      [31:0] cfg_rs2,
+    input             start,
+    output reg        done,
+    output reg [31:0] araddr,
+    output reg [7:0]  arlen,
+    output reg        arvalid,
+    input             arready,
+    input      [31:0] rdata,
+    input             rvalid,
+    output            rready,
+    output reg [31:0] awaddr,
+    output reg [7:0]  awlen,
+    output reg        awvalid,
+    input             awready,
+    output     [31:0] wdata,
+    output reg        wlast,
+    output reg        wvalid,
+    input             wready,
+    input             bvalid
+);
+    localparam DEPTH = 256;       // FIFO words
+    localparam B_MAX = 8;         // outstanding write bursts
+
+    // ---------------- configuration ----------------
+    reg [31:0] c_src, c_dst, c_rp, c_wp;
+    reg [21:0] c_rlen, c_wlen;    // row lengths in words
+    reg [15:0] c_rrows, c_wrows;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            c_src <= 0; c_dst <= 0; c_rp <= 0; c_wp <= 0;
+            c_rlen <= 0; c_wlen <= 0; c_rrows <= 0; c_wrows <= 0;
+        end else if (cfg_we) begin
+            case (cfg_sel)
+                3'd0: begin c_src <= cfg_rs1; c_dst <= cfg_rs2; end
+                3'd1: begin c_rlen <= cfg_rs1[23:2]; c_rrows <= cfg_rs2[15:0]; end
+                3'd2: begin c_wlen <= cfg_rs1[23:2]; c_wrows <= cfg_rs2[15:0]; end
+                3'd3: begin c_rp <= cfg_rs1; c_wp <= cfg_rs2; end
+                default: ;
+            endcase
+        end
+    end
+
+    // ---------------- FIFO ----------------
+    reg        running;
+    reg [31:0] fifo [0:DEPTH-1];  // distributed RAM, asynchronous read
+    reg [7:0]  fwp, frp;
+    reg [8:0]  cnt;               // words in the FIFO
+    reg [8:0]  used;              // words in the FIFO + reserved by issued reads
+    reg [6:0]  r_blen, w_blen;
+    wire r_hs  = running && rvalid;          // RREADY is always high
+    wire w_hs  = wvalid && wready;
+    wire ar_hs = arvalid && arready;
+    assign rready = 1'b1;
+    assign wdata  = fifo[frp];
+    always @(posedge clk) if (r_hs) fifo[fwp] <= rdata;
+
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            fwp <= 0; frp <= 0; cnt <= 0; used <= 0;
+        end else if (start) begin
+            fwp <= 0; frp <= 0; cnt <= 0; used <= 0;
+        end else begin
+            if (r_hs) fwp <= fwp + 1'b1;
+            if (w_hs) frp <= frp + 1'b1;
+            cnt  <= cnt + {8'd0, r_hs} - {8'd0, w_hs};
+            used <= used + (ar_hs ? {2'd0, r_blen} : 9'd0) - {8'd0, w_hs};
+        end
+    end
+
+    // ---------------- reader ----------------
+    localparam [1:0] RS_IDLE = 2'd0, RS_CALC = 2'd1, RS_AR = 2'd2;
+    reg [1:0]  rs;
+    reg [31:0] r_row, r_addr;
+    reg [21:0] r_left;            // words left in the current row
+    reg [15:0] r_rows;            // rows left, current one included
+    wire [10:0] r_to4k = (r_addr[11:2] == 10'd0) ? 11'd1024 : {1'b0, (10'd0 - r_addr[11:2])};
+    wire [6:0]  r_cap  = (r_to4k < 11'd64) ? r_to4k[6:0] : 7'd64;
+    wire [6:0]  r_bw   = (r_left < {15'd0, r_cap}) ? r_left[6:0] : r_cap;
+    wire [9:0]  r_need = {1'b0, used} + {3'd0, r_blen};
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            rs <= RS_IDLE; r_row <= 0; r_addr <= 0; r_left <= 0; r_rows <= 0; r_blen <= 0;
+            arvalid <= 1'b0; araddr <= 0; arlen <= 0;
+        end else begin
+            case (rs)
+                RS_IDLE: if (start) begin
+                    r_row <= c_src; r_addr <= c_src; r_left <= c_rlen; r_rows <= c_rrows;
+                    rs <= RS_CALC;
+                end
+                RS_CALC: begin r_blen <= r_bw; rs <= RS_AR; end
+                RS_AR: begin
+                    if (!arvalid) begin
+                        if (r_need <= DEPTH) begin
+                            arvalid <= 1'b1; araddr <= r_addr; arlen <= {1'b0, r_blen} - 8'd1;
+                        end
+                    end else if (arready) begin
+                        arvalid <= 1'b0;
+                        if (r_left == {15'd0, r_blen}) begin
+                            if (r_rows == 16'd1) rs <= RS_IDLE;
+                            else begin
+                                r_rows <= r_rows - 1'b1;
+                                r_row  <= r_row + c_rp;
+                                r_addr <= r_row + c_rp;
+                                r_left <= c_rlen;
+                                rs <= RS_CALC;
+                            end
+                        end else begin
+                            r_addr <= r_addr + {23'd0, r_blen, 2'b00};
+                            r_left <= r_left - {15'd0, r_blen};
+                            rs <= RS_CALC;
+                        end
+                    end
+                end
+                default: rs <= RS_IDLE;
+            endcase
+        end
+    end
+
+    // ---------------- writer (posted) ----------------
+    localparam [1:0] WS_IDLE = 2'd0, WS_CALC = 2'd1, WS_AW = 2'd2, WS_W = 2'd3;
+    reg [1:0]  ws;
+    reg [31:0] w_row, w_addr;
+    reg [21:0] w_left;
+    reg [15:0] w_rows;
+    reg [6:0]  w_beat;
+    reg [3:0]  b_pend;
+    wire [10:0] w_to4k = (w_addr[11:2] == 10'd0) ? 11'd1024 : {1'b0, (10'd0 - w_addr[11:2])};
+    wire [6:0]  w_cap  = (w_to4k < 11'd64) ? w_to4k[6:0] : 7'd64;
+    wire [6:0]  w_bw   = (w_left < {15'd0, w_cap}) ? w_left[6:0] : w_cap;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ws <= WS_IDLE; w_row <= 0; w_addr <= 0; w_left <= 0; w_rows <= 0;
+            w_blen <= 0; w_beat <= 0;
+            awvalid <= 1'b0; awaddr <= 0; awlen <= 0; wvalid <= 1'b0; wlast <= 1'b0;
+        end else begin
+            case (ws)
+                WS_IDLE: if (start) begin
+                    w_row <= c_dst; w_addr <= c_dst; w_left <= c_wlen; w_rows <= c_wrows;
+                    ws <= WS_CALC;
+                end
+                WS_CALC: begin w_blen <= w_bw; ws <= WS_AW; end
+                WS_AW: begin
+                    if (!awvalid) begin
+                        if (cnt >= {2'd0, w_blen} && b_pend < B_MAX - 1) begin
+                            awvalid <= 1'b1; awaddr <= w_addr; awlen <= {1'b0, w_blen} - 8'd1;
+                        end
+                    end else if (awready) begin
+                        awvalid <= 1'b0;
+                        wvalid <= 1'b1; wlast <= (w_blen == 7'd1); w_beat <= 7'd1;
+                        ws <= WS_W;
+                    end
+                end
+                WS_W: if (wready) begin
+                    if (wlast) begin
+                        wvalid <= 1'b0; wlast <= 1'b0;
+                        if (w_left == {15'd0, w_blen}) begin
+                            if (w_rows == 16'd1) ws <= WS_IDLE;
+                            else begin
+                                w_rows <= w_rows - 1'b1;
+                                w_row  <= w_row + c_wp;
+                                w_addr <= w_row + c_wp;
+                                w_left <= c_wlen;
+                                ws <= WS_CALC;
+                            end
+                        end else begin
+                            w_addr <= w_addr + {23'd0, w_blen, 2'b00};
+                            w_left <= w_left - {15'd0, w_blen};
+                            ws <= WS_CALC;
+                        end
+                    end else begin
+                        wlast  <= (w_beat == w_blen - 7'd1);
+                        w_beat <= w_beat + 1'b1;
+                    end
+                end
+                default: ws <= WS_IDLE;
+            endcase
+        end
+    end
+
+    wire b_inc = w_hs && wlast;
+    wire b_dec = running && bvalid;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) b_pend <= 4'd0;
+        else b_pend <= b_pend + (b_inc ? 4'd1 : 4'd0) - (b_dec ? 4'd1 : 4'd0);
+    end
+
+    // ---------------- completion ----------------
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            running <= 1'b0; done <= 1'b0;
+        end else begin
+            done <= 1'b0;
+            if (start) running <= 1'b1;
+            else if (running && !done && rs == RS_IDLE && ws == WS_IDLE && b_pend == 4'd0) begin
+                running <= 1'b0; done <= 1'b1;
+            end
         end
     end
 endmodule

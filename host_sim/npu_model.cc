@@ -5,7 +5,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
+#include <vector>
+
+#include "npu_cp.h"
 #include "npu_ew.h"
 #include "npu_gemm.h"
 #include "npu_sm.h"
@@ -93,6 +97,41 @@ void ew_run() {
   g_ew_runs++;
   g_ew_elems += e.n;
 }
+// ---- strided copy engine (funct3 = NPU_FUNCT3_CP), same rules as NPU_CP ----
+struct CpRegs {
+  uintptr_t src, dst;
+  uint32_t lr, rr, lw, rw, pr, pw;
+} cp;
+uint64_t g_cp_runs = 0, g_cp_bytes = 0;
+[[noreturn]] void cp_die(const char* why) {
+  fprintf(stderr, "NPU model: illegal CP RUN: %s (lr=%u rr=%u pr=%u lw=%u rw=%u pw=%u)\n", why,
+          cp.lr, cp.rr, cp.pr, cp.lw, cp.rw, cp.pw);
+  abort();
+}
+void cp_run() {
+  if ((cp.src | cp.dst | cp.lr | cp.lw | cp.pr | cp.pw) & 3)
+    cp_die("not a multiple of 4");
+  if (cp.lr < 4 || cp.lw < 4 || cp.lr >= (1u << 24) || cp.lw >= (1u << 24)) cp_die("length");
+  if (cp.rr < 1 || cp.rw < 1 || cp.rr > 0xFFFF || cp.rw > 0xFFFF) cp_die("rows");
+  if ((uint64_t)cp.lr * cp.rr != (uint64_t)cp.lw * cp.rw) cp_die("read / write totals differ");
+  const uint64_t s1 = cp.src + (uint64_t)cp.pr * (cp.rr - 1) + cp.lr;
+  const uint64_t d1 = cp.dst + (uint64_t)cp.pw * (cp.rw - 1) + cp.lw;
+  if (!(s1 <= cp.dst || d1 <= cp.src)) cp_die("source and destination overlap");
+  std::vector<int8_t> stream;
+  stream.reserve((size_t)cp.lr * cp.rr);
+  for (uint32_t i = 0; i < cp.rr; ++i) {
+    const int8_t* p = (const int8_t*)(cp.src + (uintptr_t)i * cp.pr);
+    stream.insert(stream.end(), p, p + cp.lr);
+  }
+  size_t k = 0;
+  for (uint32_t j = 0; j < cp.rw; ++j) {
+    memcpy((int8_t*)(cp.dst + (uintptr_t)j * cp.pw), &stream[k], cp.lw);
+    k += cp.lw;
+  }
+  g_cp_runs++;
+  g_cp_bytes += stream.size();
+}
+
 // ---- softmax row engine (funct3 = NPU_FUNCT3_SM), same rules as NPU_SM ----
 struct SmState {
   int32_t tab[512];        // acc | exp, snapshot taken by command 0
@@ -169,6 +208,17 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
     return 0;
   }
   if (funct3 == NPU_FUNCT3_SM) return sm_cmd(funct7, rs1, rs2);
+  if (funct3 == NPU_FUNCT3_CP) {
+    switch (funct7) {
+      case 0: cp.src = rs1; cp.dst = rs2; break;
+      case 1: cp.lr = (uint32_t)rs1; cp.rr = (uint32_t)rs2; break;
+      case 2: cp.lw = (uint32_t)rs1; cp.rw = (uint32_t)rs2; break;
+      case 3: cp.pr = (uint32_t)rs1; cp.pw = (uint32_t)rs2; break;
+      case 7: cp_run(); break;
+      default: break;
+    }
+    return 0;
+  }
   if (funct3 != NPU_FUNCT3_GEMM) return 0;
   switch (funct7) {
     case NPU_REG_A: r.a = rs1; r.lda = (uint32_t)rs2; break;
@@ -195,6 +245,8 @@ uint32_t software_cfu_raw(uint32_t funct3, uint32_t funct7, CfuWord rs1, CfuWord
 extern "C" void npu_model_report() {
   printf("\nNPU model: %llu GEMM runs, %.1f M MACs; driver fallbacks=%u\n",
          (unsigned long long)g_runs, g_macs / 1e6, g_npu_gemm_stats.fallbacks);
+  printf("NPU model: %llu CP runs, %.1f MB copied; driver rejects=%u\n",
+         (unsigned long long)g_cp_runs, g_cp_bytes / 1e6, g_npu_cp_stats.rejects);
   printf("NPU model: %llu EW runs, %.1f M elements; driver rejects=%u\n",
          (unsigned long long)g_ew_runs, g_ew_elems / 1e6, g_npu_ew_stats.rejects);
   printf("NPU model: %llu SM rows (%u ops, %u CPU-fallback rows)\n", (unsigned long long)g_sm_rows,
