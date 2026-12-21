@@ -334,6 +334,8 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 
 ## 7. 下一步優化（供分工討論）
 
+**2026/12/21 接手建議**：先看 [70 MHz 後的最佳化方向與驗證方法](optimization_roadmap.md)。以 §6.6 為比較基準，優先驗證 Attention 等價簡化，再依新版 profile 決定 LayerNorm 與 FFN2 的投入順序。
+
 Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
 
 | 方向 | 預期效益 | 難度 | 依據 |
