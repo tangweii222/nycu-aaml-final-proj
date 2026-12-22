@@ -1,5 +1,6 @@
 // See cls_skip.h.
 #include "cls_skip.h"
+#include "fast_ops.h"
 
 #include <stdint.h>
 
@@ -563,6 +564,28 @@ void PlanAttention(int nops, int nt) {
   }
 }
 
+void PrecomputeMeans(int nops) {
+  for (int i = 0; i < nops; ++i) {
+    if (Code(i) != tflite::BuiltinOperator_MEAN) continue;
+    const int in = In(i, 0);
+    const int ax_t = In(i, 1);
+    const int out = Out(i);
+    if (!Valid(in) || !Valid(ax_t) || !Valid(out)) continue;
+    int na = 0;
+    const int32_t* ax = ConstI32(ax_t, &na);
+    const int nd = Rank(in);
+    if (!ax || na != 1 || nd < 1) continue;
+    int a = ax[0] < 0 ? ax[0] + nd : ax[0];
+    if (a != nd - 1) continue;
+    float in_s = 0.0f, out_s = 0.0f;
+    int32_t in_zp = 0, out_zp = 0;
+    if (!Int8Quant(in, &in_s, &in_zp) || !Int8Quant(out, &out_s, &out_zp)) {
+      continue;
+    }
+    fast_ops::PrecomputeMeanLut(Dim(in, nd - 1), in_zp, in_s, out_zp, out_s);
+  }
+}
+
 }  // namespace
 
 void Plan(const void* model) {
@@ -598,6 +621,7 @@ void Plan(const void* model) {
   g_state.attn_layers = 0;
   g_state.skipped_count = 0;
   PlanAttention(nops, nt);
+  PrecomputeMeans(nops);
   g_state.num_ops = nops;
 }
 

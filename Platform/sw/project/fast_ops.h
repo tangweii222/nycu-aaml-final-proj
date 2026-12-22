@@ -56,6 +56,12 @@ bool MeanInt8(const int8_t* in, const int* in_dims, int in_ndims,
               const int* axis, int num_axis, int8_t* out, bool quantized,
               int32_t in_zp, float in_scale, int32_t out_zp, float out_scale);
 
+// Precompute exact 255-threshold table for quantized MeanInt8 (called once
+// from cls_skip::Plan() outside the timed region).
+void PrecomputeMeanLut(int depth, int32_t in_zp, float in_scale,
+                       int32_t out_zp, float out_scale);
+
+
 // reference_ops::Softmax<int8_t, int8_t>.
 bool SoftmaxInt8(const tflite::SoftmaxParams& p,
                  const tflite::RuntimeShape& in_shape, const int8_t* in,
@@ -74,6 +80,18 @@ bool TransposeInt8(const tflite::TransposeParams& p,
 // TransposeRowsColumns): out[b][c][r] = in[b][r][c].
 bool TransposeLast2Int8(const tflite::RuntimeShape& in_shape, const int8_t* in,
                         int8_t* out);
+
+// Row-0-only int8 BATCH_MATMUL for untransposed LHS [..., M, K] and
+// untransposed RHS [..., K, N] (adj_x == false, adj_y == false).
+// Computes row 0 of each batch directly along RHS's contiguous rows,
+// skipping RHS transpose and NPU GEMM.
+bool BatchMatMulRow0Int8(const tflite::FullyConnectedParams& params,
+                         const tflite::RuntimeShape& lhs_shape,
+                         const int8_t* lhs_data,
+                         const tflite::RuntimeShape& rhs_shape,
+                         const int8_t* rhs_data,
+                         const tflite::RuntimeShape& output_shape,
+                         int8_t* output_data);
 
 #if FAST_OPS_SELFTEST
 // Number of fast-op calls verified against the reference (host_sim only).

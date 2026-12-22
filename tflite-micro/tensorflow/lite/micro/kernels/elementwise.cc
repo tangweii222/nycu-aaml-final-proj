@@ -43,6 +43,7 @@ struct OpDataAbsRsqrt {
   int input_offset;
   int output_offset;
   bool needs_rescale;
+  int16_t lut_idx;  // AAML: index into g_rsqrt_lut_cache, or -1
   TfLiteQuantizationType input_quantization_type;
   TfLiteType input_type;
 };
@@ -76,6 +77,64 @@ inline void SetRsqrtOutputMultiplier(const float input_scale,
   const double scale =
       1. / static_cast<double>((std::sqrt(input_scale) * output_scale));
   QuantizeMultiplier(scale, multiplier, shift);
+}
+
+constexpr int kMaxRsqrtLuts = 32;
+
+struct RsqrtLutEntry {
+  int32_t multiplier;
+  int shift;
+  int input_offset;
+  int output_offset;
+  int8_t lut[256];
+};
+
+struct RsqrtLutCache {
+  int count;
+  int pad;
+  RsqrtLutEntry entries[kMaxRsqrtLuts];
+};
+
+RsqrtLutCache g_rsqrt_lut_cache;  // ~8.7 KB -> .bss
+
+inline int8_t RsqrtEvalQuantizedInt8(const OpDataAbsRsqrt* op_data, int8_t i) {
+  const int32_t value = static_cast<int32_t>(i) - op_data->input_offset;
+  constexpr int kShift = 20;
+  if (value <= 0) return 127;
+  int32_t inv_sqrt_multiplier;
+  int inv_sqrt_shift;
+  GetInvSqrtQuantizedMultiplierExp(value, kReverseShift, &inv_sqrt_multiplier,
+                                   &inv_sqrt_shift);
+  const int32_t data = tflite::MultiplyByQuantizedMultiplier(
+      static_cast<int32_t>(1), inv_sqrt_multiplier, inv_sqrt_shift + kShift);
+  const int32_t output =
+      tflite::MultiplyByQuantizedMultiplier(data, op_data->multiplier,
+                                            op_data->shift - kShift) +
+      op_data->output_offset;
+  return static_cast<int8_t>(
+      std::min<int32_t>(std::max<int32_t>(output, -128), 127));
+}
+
+int16_t GetOrBuildRsqrtLut(const OpDataAbsRsqrt* op_data) {
+  for (int i = 0; i < g_rsqrt_lut_cache.count; ++i) {
+    const RsqrtLutEntry& e = g_rsqrt_lut_cache.entries[i];
+    if (e.multiplier == op_data->multiplier && e.shift == op_data->shift &&
+        e.input_offset == op_data->input_offset &&
+        e.output_offset == op_data->output_offset) {
+      return static_cast<int16_t>(i);
+    }
+  }
+  if (g_rsqrt_lut_cache.count >= kMaxRsqrtLuts) return -1;
+  const int idx = g_rsqrt_lut_cache.count++;
+  RsqrtLutEntry& e = g_rsqrt_lut_cache.entries[idx];
+  e.multiplier = op_data->multiplier;
+  e.shift = op_data->shift;
+  e.input_offset = op_data->input_offset;
+  e.output_offset = op_data->output_offset;
+  for (int v = -128; v < 128; ++v) {
+    e.lut[v + 128] = RsqrtEvalQuantizedInt8(op_data, static_cast<int8_t>(v));
+  }
+  return static_cast<int16_t>(idx);
 }
 
 typedef bool (*IsSupportedType)(TfLiteType);
@@ -121,6 +180,7 @@ TfLiteStatus PrepareAbsRsqrt(TfLiteContext* context, TfLiteNode* node) {
 
   auto* op_data = static_cast<OpDataAbsRsqrt*>(node->user_data);
   op_data->input_type = input->type;
+  op_data->lut_idx = -1;    // AAML
 
   // For int16 type input, we support both quantized and non-quantized
   // evaluation.
@@ -162,6 +222,10 @@ TfLiteStatus PrepareAbsRsqrt(TfLiteContext* context, TfLiteNode* node) {
     } else if (op_nameid == kRsrqtNameId) {
       SetRsqrtOutputMultiplier(input_scale, output_scale, &op_data->multiplier,
                                &op_data->shift);
+      if (input->type == kTfLiteInt8)
+      {
+          op_data->lut_idx = GetOrBuildRsqrtLut(op_data);   // AAML
+      }
     }
   }
   micro_context->DeallocateTempTfLiteTensor(input);
@@ -366,6 +430,51 @@ TfLiteStatus RsqrtRow0Int8(TfLiteContext* context, TfLiteNode* node) {
   return kTfLiteOk;
 }
 
+TfLiteStatus RsqrtEvalLutInt8(TfLiteContext* context, TfLiteNode* node,
+                              bool row0_only) {
+  const auto* op_data = static_cast<const OpDataAbsRsqrt*>(node->user_data);
+  const TfLiteEvalTensor* input = tflite::micro::GetEvalInput(context, node, 0);
+  TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
+  TF_LITE_ENSURE_TYPES_EQ(context, input->type, kTfLiteInt8);
+  const int8_t* in_data = tflite::micro::GetTensorData<int8_t>(input);
+  int8_t* out_data = tflite::micro::GetTensorData<int8_t>(output);
+  const int8_t* lut = g_rsqrt_lut_cache.entries[op_data->lut_idx].lut + 128;
+  const int in_off = op_data->input_offset;
+
+  if (!row0_only) {
+    const size_t n = ElementCount(*input->dims);
+    for (size_t i = 0; i < n; ++i) {
+      const int8_t x = in_data[i];
+      if (__builtin_expect(x < in_off, 0)) {
+        MicroPrintf("Rsqrt is only defined for positive values");
+        return kTfLiteError;
+      }
+      out_data[i] = lut[x];
+    }
+    return kTfLiteOk;
+  }
+
+  const int nd = input->dims->size;
+  const size_t last =
+      nd >= 1 ? static_cast<size_t>(input->dims->data[nd - 1]) : 1;
+  const size_t rows_axis =
+      nd >= 2 ? static_cast<size_t>(input->dims->data[nd - 2]) : 1;
+  if (last == 0 || rows_axis == 0) return kTfLiteOk;
+  const size_t num_elements = ElementCount(*input->dims);
+  const size_t stride = rows_axis * last;
+  for (size_t base = 0; base < num_elements; base += stride) {
+    for (size_t c = 0; c < last; ++c) {
+      const int8_t x = in_data[base + c];
+      if (__builtin_expect(x < in_off, 0)) {
+        MicroPrintf("Rsqrt is only defined for positive values");
+        return kTfLiteError;
+      }
+      out_data[base + c] = lut[x];
+    }
+  }
+  return kTfLiteOk;
+}
+
 TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
   cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   const auto* op_data = static_cast<const OpDataAbsRsqrt*>(node->user_data);
@@ -376,6 +485,9 @@ TfLiteStatus RsqrtEval(TfLiteContext* context, TfLiteNode* node) {
           context, node, [](float f) { return 1.f / std::sqrt(f); },
           /*validate_input_func=*/nullptr, type);
     case kTfLiteInt8:
+      if (op_data->lut_idx >= 0) {
+        return RsqrtEvalLutInt8(context, node, cls_skip::Row0Only());
+      }
       if (cls_skip::Row0Only()) return RsqrtRow0Int8(context, node);
       return EvalImplQuantized<int8_t>(context, node,
                                        elementwise::RsqrtEvalQuantized,

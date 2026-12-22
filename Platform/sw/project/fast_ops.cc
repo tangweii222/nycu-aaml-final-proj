@@ -469,36 +469,134 @@ void RunWalkLut(const Walk& w, const int8_t* d1, const int8_t* d2, int8_t* out,
   RunWalk(w, d1, d2, out, f);
 }
 
-// When one operand is a single value, the op is a 256-entry function of the
-// other operand: tabulate it with the exact per-element function.
-template <typename F>
-bool TryScalar(const Walk& w, const RuntimeShape& s1, const int8_t* d1,
-               const RuntimeShape& s2, const int8_t* d2, int flat,
-               int8_t* out, const F& f) {
-  int8_t lut[256];
-  const int8_t* L = lut + 128;
-  const bool full = (w.rows2 == w.ext[2]);
+constexpr int kScalarLutCacheSize = 32;
+
+struct ScalarLutKey {
+  uint8_t kind;   // 0=Add, 1=Sub, 2=SqDiff, 3=Mul
+  uint8_t side;   // 0: input2 is scalar, 1: input1 is scalar
+  int8_t scalar;
+  uint8_t pad;
+  int32_t left_shift;
+  int32_t in1_off, in1_m, in1_s;
+  int32_t in2_off, in2_m, in2_s;
+  int32_t out_m, out_s, out_off;
+  int32_t amin, amax;
+};
+
+struct ScalarLutCache {
+  int count;
+  int victim;
+  int last_hit;
+  int pad;
+  ScalarLutKey keys[kScalarLutCacheSize];
+  int8_t luts[kScalarLutCacheSize][256];
+};
+
+ScalarLutCache g_scalar_lut_cache;  // ~10 KB -> .bss
+
+inline bool SameScalarKey(const ScalarLutKey& a, const ScalarLutKey& b) {
+  return a.kind == b.kind && a.side == b.side && a.scalar == b.scalar &&
+         a.left_shift == b.left_shift && a.in1_off == b.in1_off &&
+         a.in1_m == b.in1_m && a.in1_s == b.in1_s && a.in2_off == b.in2_off &&
+         a.in2_m == b.in2_m && a.in2_s == b.in2_s && a.out_m == b.out_m &&
+         a.out_s == b.out_s && a.out_off == b.out_off && a.amin == b.amin &&
+         a.amax == b.amax;
+}
+
+int FindScalarLut(const ScalarLutKey& key) {
+  const int n = g_scalar_lut_cache.count;
+  if (n <= 0) return -1;
+  int start = g_scalar_lut_cache.last_hit + 1;
+  if (start >= n) start = 0;
+  for (int i = 0; i < n; ++i) {
+    const int idx = (start + i < n) ? (start + i) : (start + i - n);
+    if (SameScalarKey(g_scalar_lut_cache.keys[idx], key)) {
+      g_scalar_lut_cache.last_hit = idx;
+      return idx;
+    }
+  }
+  return -1;
+}
+
+int AllocScalarLutSlot(const ScalarLutKey& key) {
+  int slot;
+  if (g_scalar_lut_cache.count < kScalarLutCacheSize) {
+    slot = g_scalar_lut_cache.count++;
+  } else {
+    slot = g_scalar_lut_cache.victim;
+    g_scalar_lut_cache.victim = (slot + 1) % kScalarLutCacheSize;
+  }
+  g_scalar_lut_cache.keys[slot] = key;
+  g_scalar_lut_cache.last_hit = slot;
+  return slot;
+}
+
+inline ScalarLutKey MakeScalarKey(uint8_t kind, uint8_t side, int8_t scalar,
+                                  const ArithmeticParams& p) {
+  ScalarLutKey k;
+  k.kind = kind;
+  k.side = side;
+  k.scalar = scalar;
+  k.pad = 0;
+  if (kind == 3) {
+    k.left_shift = 0;
+    k.in1_m = k.in1_s = k.in2_m = k.in2_s = 0;
+  } else {
+    k.left_shift = p.left_shift;
+    k.in1_m = p.input1_multiplier;
+    k.in1_s = p.input1_shift;
+    k.in2_m = p.input2_multiplier;
+    k.in2_s = p.input2_shift;
+  }
+  k.in1_off = p.input1_offset;
+  k.in2_off = p.input2_offset;
+  k.out_m = p.output_multiplier;
+  k.out_s = p.output_shift;
+  k.out_off = p.output_offset;
+  k.amin = p.quantized_activation_min;
+  k.amax = p.quantized_activation_max;
+  return k;
+}
+
+template <typename FillFn>
+bool TryScalarCached(uint8_t kind, const ArithmeticParams& p, const Walk& w,
+                     const RuntimeShape& s1, const int8_t* d1,
+                     const RuntimeShape& s2, const int8_t* d2, int flat,
+                     int8_t* out, const FillFn& fill_lut) {
+  int side = -1;
+  int8_t sv = 0;
   if (s2.FlatSize() == 1 && s1.FlatSize() == flat) {
-    const int8_t bv = d2[0];
-    for (int v = -128; v < 128; ++v) lut[v + 128] = f((int8_t)v, bv);
+    side = 0;
+    sv = d2[0];
+  } else if (s1.FlatSize() == 1 && s2.FlatSize() == flat) {
+    side = 1;
+    sv = d1[0];
+  } else {
+    return false;
+  }
+  const ScalarLutKey key =
+      MakeScalarKey(kind, static_cast<uint8_t>(side), sv, p);
+  int slot = FindScalarLut(key);
+  if (slot < 0) {
+    slot = AllocScalarLutSlot(key);
+    fill_lut(side, sv, g_scalar_lut_cache.luts[slot]);
+  }
+  const int8_t* L = g_scalar_lut_cache.luts[slot] + 128;
+  const bool full = (w.rows2 == w.ext[2]);
+  if (side == 0) {
     if (full) {
       Map1(d1, out, flat, [L](int, int8_t x) -> int8_t { return L[x]; });
     } else {
       RunWalk(w, d1, d2, out, [L](int8_t a, int8_t) -> int8_t { return L[a]; });
     }
-    return true;
-  }
-  if (s1.FlatSize() == 1 && s2.FlatSize() == flat) {
-    const int8_t av = d1[0];
-    for (int v = -128; v < 128; ++v) lut[v + 128] = f(av, (int8_t)v);
+  } else {
     if (full) {
       Map1(d2, out, flat, [L](int, int8_t x) -> int8_t { return L[x]; });
     } else {
       RunWalk(w, d1, d2, out, [L](int8_t, int8_t b) -> int8_t { return L[b]; });
     }
-    return true;
   }
-  return false;
+  return true;
 }
 
 
@@ -635,7 +733,42 @@ bool AddLike(const ArithmeticParams& p, const RuntimeShape& s1,
       }
     }
   }
-  if (TryScalar(w, s1, d1, s2, d2, flat, out, direct)) return true;
+  const uint8_t kind_id = K == AddKind::kAdd ? 0u : K == AddKind::kSub ? 1u : 2u;
+  if (TryScalarCached(kind_id, p, w, s1, d1, s2, d2, flat, out,
+                      [&p](int side, int8_t sv, int8_t* lut) {
+                        Requant rq;
+                        const bool fast_rq = Requant::FromSmallerThanOne(
+                            p.output_multiplier, p.output_shift, &rq);
+                        if (side == 0) {
+                          const int32_t sb = ScaledInput(
+                              sv, p.input2_offset, p.left_shift,
+                              p.input2_multiplier, p.input2_shift);
+                          for (int v = -128; v < 128; ++v) {
+                            const int32_t sa = ScaledInput(
+                                static_cast<int8_t>(v), p.input1_offset,
+                                p.left_shift, p.input1_multiplier,
+                                p.input1_shift);
+                            lut[v + 128] =
+                                fast_rq ? FinishAddLikeFast<K>(sa, sb, rq, p)
+                                        : FinishAddLike<K>(sa, sb, p);
+                          }
+                        } else {
+                          const int32_t sa = ScaledInput(
+                              sv, p.input1_offset, p.left_shift,
+                              p.input1_multiplier, p.input1_shift);
+                          for (int v = -128; v < 128; ++v) {
+                            const int32_t sb = ScaledInput(
+                                static_cast<int8_t>(v), p.input2_offset,
+                                p.left_shift, p.input2_multiplier,
+                                p.input2_shift);
+                            lut[v + 128] =
+                                fast_rq ? FinishAddLikeFast<K>(sa, sb, rq, p)
+                                        : FinishAddLike<K>(sa, sb, p);
+                          }
+                        }
+                      })) {
+    return true;
+  }
 
   if (flat < kTableMinElems) {
     RunWalk(w, d1, d2, out, direct);
@@ -757,6 +890,116 @@ static bool SquaredDifferenceInt8Impl(const ArithmeticParams& p, const RuntimeSh
   return AddLike<AddKind::kSqDiff>(p, s1, d1, s2, d2, so, out);
 }
 
+constexpr int kMeanLutCacheSize = 48;
+
+struct MeanLutEntry {
+  int depth;
+  int32_t in_zp;
+  int32_t out_zp;
+  float in_scale;
+  float out_scale;
+  int32_t thr[255];  // thr[k] = smallest row sum with eval_mean(sum) >= k - 127
+};
+
+struct MeanLutCache {
+  int count;
+  int last_hit;
+  int pad[2];
+  MeanLutEntry entries[kMeanLutCacheSize];
+};
+
+MeanLutCache g_mean_lut_cache;  // ~50 KB -> .bss
+
+inline int FindMeanLut(int depth, int32_t in_zp, float in_scale,
+                       int32_t out_zp, float out_scale) {
+  const int n = g_mean_lut_cache.count;
+  if (n <= 0) return -1;
+  int start = g_mean_lut_cache.last_hit + 1;
+  if (start >= n) start = 0;
+  for (int i = 0; i < n; ++i) {
+    const int idx = (start + i < n) ? (start + i) : (start + i - n);
+    const MeanLutEntry& e = g_mean_lut_cache.entries[idx];
+    if (e.depth == depth && e.in_zp == in_zp && e.out_zp == out_zp &&
+        e.in_scale == in_scale && e.out_scale == out_scale) {
+      g_mean_lut_cache.last_hit = idx;
+      return idx;
+    }
+  }
+  return -1;
+}
+
+inline int8_t SearchMeanLut(const int32_t* thr, int32_t sum) {
+  uint32_t res = 0;
+  if (sum >= thr[127]) res |= 128u;
+  if (sum >= thr[(res | 64u) - 1]) res |= 64u;
+  if (sum >= thr[(res | 32u) - 1]) res |= 32u;
+  if (sum >= thr[(res | 16u) - 1]) res |= 16u;
+  if (sum >= thr[(res | 8u) - 1]) res |= 8u;
+  if (sum >= thr[(res | 4u) - 1]) res |= 4u;
+  if (sum >= thr[(res | 2u) - 1]) res |= 2u;
+  if (sum >= thr[(res | 1u) - 1]) res |= 1u;
+  return static_cast<int8_t>(static_cast<int32_t>(res) - 128);
+}
+
+void PrecomputeMeanLut(int depth, int32_t in_zp, float in_scale,
+                       int32_t out_zp, float out_scale) {
+  if (depth <= 0 || depth > (1 << 23) || in_scale <= 0.0f || out_scale <= 0.0f) {
+    return;
+  }
+  if (FindMeanLut(depth, in_zp, in_scale, out_zp, out_scale) >= 0) return;
+  if (g_mean_lut_cache.count >= kMeanLutCacheSize) return;
+
+  MeanLutEntry& e = g_mean_lut_cache.entries[g_mean_lut_cache.count];
+  e.depth = depth;
+  e.in_zp = in_zp;
+  e.out_zp = out_zp;
+  e.in_scale = in_scale;
+  e.out_scale = out_scale;
+
+  const float scale = in_scale / out_scale;
+  const float bias = -in_zp * scale;
+  auto eval_mean = [=](int32_t sum) -> int32_t {
+    float float_mean = static_cast<float>(sum) / static_cast<float>(depth);
+    float result = tflite::TfLiteMin(
+        tflite::TfLiteRound(float_mean * scale + bias) + out_zp,
+        static_cast<float>(std::numeric_limits<int8_t>::max()));
+    result = tflite::TfLiteMax(
+        result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+    return static_cast<int32_t>(result);
+  };
+
+  const int32_t smin = -128 * depth;
+  const int32_t smax = 127 * depth;
+  const int32_t max_val = eval_mean(smax);
+  int32_t prev_lo = smin;
+  for (int k = 0; k < 255; ++k) {
+    const int32_t target = k - 127;
+    if (max_val < target) {
+      e.thr[k] = std::numeric_limits<int32_t>::max();
+      continue;
+    }
+    int32_t lo = prev_lo;
+    int32_t hi = smax;
+    const float f_est = ((static_cast<float>(target - out_zp) - bias) / scale) *
+                        static_cast<float>(depth);
+    if (f_est > static_cast<float>(lo) && f_est < static_cast<float>(hi)) {
+      const int32_t g = static_cast<int32_t>(f_est);
+      const int32_t wlo = g - 4 > lo ? g - 4 : lo;
+      const int32_t whi = g + 4 < hi ? g + 4 : hi;
+      if (eval_mean(whi) >= target) hi = whi;
+      if (wlo > lo && eval_mean(wlo) < target) lo = wlo + 1;
+    }
+    while (lo < hi) {
+      const int32_t mid = lo + ((hi - lo) >> 1);
+      if (eval_mean(mid) >= target) hi = mid;
+      else lo = mid + 1;
+    }
+    e.thr[k] = lo;
+    prev_lo = lo;
+  }
+  ++g_mean_lut_cache.count;
+}
+
 static bool MulInt8Impl(const ArithmeticParams& p, const RuntimeShape& s1,
              const int8_t* d1, const RuntimeShape& s2, const int8_t* d2,
              const RuntimeShape& so, int8_t* out) {
@@ -793,7 +1036,30 @@ static bool MulInt8Impl(const ArithmeticParams& p, const RuntimeShape& s1,
       }
     }
   }
-  if (TryScalar(w, s1, d1, s2, d2, flat, out, f)) return true;
+  if (TryScalarCached(
+          3u, p, w, s1, d1, s2, d2, flat, out,
+          [&p, &f](int side, int8_t sv, int8_t* lut) {
+            Requant rq;
+            if (Requant::FromShift(p.output_multiplier, p.output_shift, &rq)) {
+              const int32_t s =
+                  (side == 0 ? p.input2_offset : p.input1_offset) + sv;
+              const int32_t vo = (side == 0 ? p.input1_offset : p.input2_offset);
+              for (int v = -128; v < 128; ++v) {
+                const int32_t r = p.output_offset + rq.Apply((vo + v) * s);
+                lut[v + 128] = static_cast<int8_t>(
+                    Clamp(r, p.quantized_activation_min,
+                          p.quantized_activation_max));
+              }
+            } else if (side == 0) {
+              for (int v = -128; v < 128; ++v)
+                lut[v + 128] = f(static_cast<int8_t>(v), sv);
+            } else {
+              for (int v = -128; v < 128; ++v)
+                lut[v + 128] = f(sv, static_cast<int8_t>(v));
+            }
+          })) {
+    return true;
+  }
   Requant rq;
   if (!Requant::FromShift(p.output_multiplier, p.output_shift, &rq)) {
     RunWalk(w, d1, d2, out, f);
@@ -891,14 +1157,21 @@ static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
   for (int i = 0; i < in_ndims - 1; ++i) rows *= in_dims[i];
 
   // Same finalization as reference_ops::Mean / QuantizedMeanOrSum.
-  const float scale = in_scale / out_scale;
-  const float bias = -in_zp * scale;
+  const int32_t* mean_thr = nullptr;
+  if (quantized) {
+    const int idx = FindMeanLut(depth, in_zp, in_scale, out_zp, out_scale);
+    if (idx >= 0) mean_thr = g_mean_lut_cache.entries[idx].thr;
+  }
+  const float scale = (quantized && !mean_thr) ? (in_scale / out_scale) : 0.0f;
+  const float bias = (quantized && !mean_thr) ? (-in_zp * scale) : 0.0f;
   // [CLS] skipping: only index 0 of the second-to-last axis is consumed.
   const int row_period =
       (cls_skip::Row0Only() && in_ndims >= 2) ? in_dims[in_ndims - 2] : 1;
   auto finish = [&](int r, int32_t sum) {
     if (!quantized) {
       out[r] = static_cast<int8_t>(sum / static_cast<int32_t>(depth));
+    } else if (mean_thr != nullptr) {
+      out[r] = SearchMeanLut(mean_thr, sum);
     } else {
       float float_mean =
           static_cast<float>(sum) / static_cast<float>(depth);
@@ -1457,6 +1730,205 @@ bool TransposeInt8(const tflite::TransposeParams& p, const RuntimeShape& in_shap
 }
 
 
+namespace {
+
+// Copy n bytes from a 4-byte-aligned word buffer to an arbitrarily aligned
+// destination using only 4-byte-aligned word loads/stores.
+inline void CopyAlignedSrcToAnyDst(int8_t* dst, const uint32_t* src_words,
+                                   int n) {
+  const int8_t* src_bytes = reinterpret_cast<const int8_t*>(src_words);
+  if (n < 4) {
+    for (int i = 0; i < n; ++i) dst[i] = src_bytes[i];
+    return;
+  }
+  const int mis = static_cast<int>(reinterpret_cast<uintptr_t>(dst) & 3u);
+  if (mis == 0) {
+    u32a* dw = reinterpret_cast<u32a*>(dst);
+    const int nw = n >> 2;
+    for (int i = 0; i < nw; ++i) dw[i] = src_words[i];
+    for (int i = nw << 2; i < n; ++i) dst[i] = src_bytes[i];
+    return;
+  }
+  const int head = 4 - mis;
+  for (int i = 0; i < head; ++i) dst[i] = src_bytes[i];
+  u32a* dw = reinterpret_cast<u32a*>(dst + head);
+  const int rem = n - head;
+  const int nw = rem >> 2;
+  const int sh_r = head << 3;
+  const int sh_l = 32 - sh_r;
+  uint32_t prev = src_words[0];
+  for (int i = 0; i < nw; ++i) {
+    const uint32_t next = src_words[i + 1];
+    dw[i] = (prev >> sh_r) | (next << sh_l);
+    prev = next;
+  }
+  for (int pos = head + (nw << 2); pos < n; ++pos) dst[pos] = src_bytes[pos];
+}
+
+inline int BatchExtent5D(const RuntimeShape& s, int d) {
+  if (s.Dims(d) == 1) return 0;
+  int prod = 1;
+  for (int i = d + 1; i < 5; ++i) prod *= s.Dims(i);
+  return prod;
+}
+
+bool BatchMatMulRow0Int8Impl(const tflite::FullyConnectedParams& params,
+                             const RuntimeShape& lhs_shape,
+                             const int8_t* lhs_data,
+                             const RuntimeShape& rhs_shape,
+                             const int8_t* rhs_data,
+                             const RuntimeShape& output_shape,
+                             int8_t* output_data) {
+  if (lhs_shape.DimensionsCount() < 2 || lhs_shape.DimensionsCount() > 5 ||
+      rhs_shape.DimensionsCount() < 2 || rhs_shape.DimensionsCount() > 5) {
+    return false;
+  }
+  const RuntimeShape ext_lhs = RuntimeShape::ExtendedShape(5, lhs_shape);
+  const RuntimeShape ext_rhs = RuntimeShape::ExtendedShape(5, rhs_shape);
+  const int M = ext_lhs.Dims(3);
+  const int K = ext_lhs.Dims(4);
+  const int N = ext_rhs.Dims(4);
+  constexpr int kMaxN = 256;
+  if (ext_rhs.Dims(3) != K || M <= 0 || K <= 0 || N <= 0 || N > kMaxN) {
+    return false;
+  }
+  const int b0_dim = std::max(ext_lhs.Dims(0), ext_rhs.Dims(0));
+  const int b1_dim = std::max(ext_lhs.Dims(1), ext_rhs.Dims(1));
+  const int b2_dim = std::max(ext_lhs.Dims(2), ext_rhs.Dims(2));
+  if (output_shape.FlatSize() != b0_dim * b1_dim * b2_dim * M * N) {
+    return false;
+  }
+
+  const int lhs_ext0 = BatchExtent5D(ext_lhs, 0);
+  const int lhs_ext1 = BatchExtent5D(ext_lhs, 1);
+  const int lhs_ext2 = BatchExtent5D(ext_lhs, 2);
+  const int rhs_ext0 = BatchExtent5D(ext_rhs, 0);
+  const int rhs_ext1 = BatchExtent5D(ext_rhs, 1);
+  const int rhs_ext2 = BatchExtent5D(ext_rhs, 2);
+
+  const int32_t in_off = params.input_offset;
+  const int32_t w_off = params.weights_offset;
+  const int32_t out_off = params.output_offset;
+  const int32_t out_m = params.output_multiplier;
+  const int out_s = params.output_shift;
+  const int32_t out_min = params.quantized_activation_min;
+  const int32_t out_max = params.quantized_activation_max;
+
+  Requant rq;
+  const bool fast_rq = Requant::FromShift(out_m, out_s, &rq);
+  auto finish = [&](int32_t total) -> int8_t {
+    const int32_t scaled =
+        out_off + (fast_rq ? rq.Apply(total)
+                           : MultiplyByQuantizedMultiplier(total, out_m, out_s));
+    return static_cast<int8_t>(Clamp(scaled, out_min, out_max));
+  };
+
+  for (int b0 = 0; b0 < b0_dim; ++b0) {
+    const int8_t* lp0 = lhs_data + b0 * lhs_ext0;
+    const int8_t* rp0 = rhs_data + b0 * rhs_ext0;
+    for (int b1 = 0; b1 < b1_dim; ++b1) {
+      const int8_t* lp1 = lp0 + b1 * lhs_ext1;
+      const int8_t* rp1 = rp0 + b1 * rhs_ext1;
+      for (int b2 = 0; b2 < b2_dim; ++b2) {
+        const int8_t* p = lp1 + b2 * lhs_ext2;  // row 0 of LHS: K elements
+        const int8_t* v = rp1 + b2 * rhs_ext2;  // RHS: K x N row-major
+        int8_t* out = output_data +
+                      ((b0 * b1_dim * b2_dim) + b1 * b2_dim + b2) * M * N;
+
+        // Inspect P[0, 0..K-1] for zeros and constant non-zero weights.
+        int32_t common_p = 0;
+        int32_t sum_p = 0;
+        int nz_count = 0;
+        bool single_p = true;
+        for (int k = 0; k < K; ++k) {
+          const int32_t pk = static_cast<int32_t>(p[k]) + in_off;
+          if (pk == 0) continue;
+          sum_p += pk;
+          if (nz_count == 0) {
+            common_p = pk;
+          } else if (pk != common_p) {
+            single_p = false;
+          }
+          ++nz_count;
+        }
+
+        if (nz_count == 0) {
+          const int8_t z = finish(0);
+          for (int i = 0; i < N; ++i) out[i] = z;
+          continue;
+        }
+
+        const bool v_aligned =
+            ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(v) & 3u) == 0);
+        if (single_p && nz_count <= 255 && v_aligned) {
+          // Fast path: all non-zero P weights equal common_p. Accumulate
+          // unsigned V^0x80 four columns per 32-bit word (16-bit SWAR lanes;
+          // 255 * 255 = 65025 <= 65535, no lane carry).
+          const int nw = N >> 2;
+          uint32_t even[kMaxN / 4];
+          uint32_t odd[kMaxN / 4];
+          for (int j = 0; j < nw; ++j) {
+            even[j] = 0;
+            odd[j] = 0;
+          }
+          const int32_t zero_p = -in_off;
+          for (int k = 0; k < K; ++k) {
+            if (static_cast<int32_t>(p[k]) == zero_p) continue;
+            const u32a* vw = reinterpret_cast<const u32a*>(v + k * N);
+            for (int j = 0; j < nw; ++j) {
+              const uint32_t u = vw[j] ^ 0x80808080u;
+              even[j] += u & 0x00ff00ffu;
+              odd[j] += (u >> 8) & 0x00ff00ffu;
+            }
+          }
+          const int32_t bias_u = (w_off - 128) * nz_count;
+          for (int j = 0; j < nw; ++j) {
+            const uint32_t e = even[j];
+            const uint32_t o = odd[j];
+            out[4 * j + 0] =
+                finish(common_p * (static_cast<int32_t>(e & 0xffffu) + bias_u));
+            out[4 * j + 1] =
+                finish(common_p * (static_cast<int32_t>(o & 0xffffu) + bias_u));
+            out[4 * j + 2] =
+                finish(common_p * (static_cast<int32_t>(e >> 16) + bias_u));
+            out[4 * j + 3] =
+                finish(common_p * (static_cast<int32_t>(o >> 16) + bias_u));
+          }
+          continue;
+        }
+
+        // General M=1 path: arbitrary P weights, still skipping zero weights
+        // and walking V contiguously without transposing.
+        int32_t acc[kMaxN];
+        const int32_t init = w_off * sum_p;
+        for (int i = 0; i < N; ++i) acc[i] = init;
+        for (int k = 0; k < K; ++k) {
+          const int32_t pk = static_cast<int32_t>(p[k]) + in_off;
+          if (pk == 0) continue;
+          const int8_t* vr = v + k * N;
+          if (v_aligned) {
+            const u32a* vw = reinterpret_cast<const u32a*>(vr);
+            const int nw = N >> 2;
+            for (int j = 0; j < nw; ++j) {
+              const uint32_t w = vw[j];
+              acc[4 * j + 0] += pk * static_cast<int8_t>(w);
+              acc[4 * j + 1] += pk * static_cast<int8_t>(w >> 8);
+              acc[4 * j + 2] += pk * static_cast<int8_t>(w >> 16);
+              acc[4 * j + 3] += pk * static_cast<int8_t>(w >> 24);
+            }
+          } else {
+            for (int i = 0; i < N; ++i) acc[i] += pk * vr[i];
+          }
+        }
+        for (int i = 0; i < N; ++i) out[i] = finish(acc[i]);
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 bool TransposeLast2Int8(const RuntimeShape& in_shape, const int8_t* in,
                         int8_t* out) {
   const int nd = in_shape.DimensionsCount();
@@ -1465,13 +1937,64 @@ bool TransposeLast2Int8(const RuntimeShape& in_shape, const int8_t* in,
   const int C = in_shape.Dims(nd - 1);
   int batches = 1;
   for (int i = 0; i < nd - 2; ++i) batches *= in_shape.Dims(i);
+
+  constexpr int kTileR = 64;
+  constexpr uint32_t kM0 = 0x00ff00ffu;
+  constexpr uint32_t kM1 = 0xff00ff00u;
+  constexpr uint32_t kLo = 0x0000ffffu;
+  constexpr uint32_t kHi = 0xffff0000u;
+
   for (int b = 0; b < batches; ++b) {
     const int8_t* src = in + b * R * C;
     int8_t* dst = out + b * R * C;
-    for (int r = 0; r < R; ++r) {
-      const int8_t* s = src + r * C;
-      int8_t* d = dst + r;
-      for (int c = 0; c < C; ++c) d[c * R] = s[c];
+    if ((C & 3) == 0 && (reinterpret_cast<uintptr_t>(src) & 3u) == 0) {
+      uint32_t buf[4][kTileR / 4];
+      for (int r0 = 0; r0 < R; r0 += kTileR) {
+        const int len = (R - r0 < kTileR) ? (R - r0) : kTileR;
+        const int r4 = len & ~3;
+        for (int c = 0; c < C; c += 4) {
+          const int8_t* s = src + r0 * C + c;
+          for (int k = 0; k < r4; k += 4) {
+            const uint32_t w0 = *reinterpret_cast<const u32a*>(s);
+            const uint32_t w1 = *reinterpret_cast<const u32a*>(s + C);
+            const uint32_t w2 = *reinterpret_cast<const u32a*>(s + 2 * C);
+            const uint32_t w3 = *reinterpret_cast<const u32a*>(s + 3 * C);
+            s += 4 * C;
+            const uint32_t a0 = (w0 & kM0) | ((w1 & kM0) << 8);
+            const uint32_t a1 = ((w0 >> 8) & kM0) | (w1 & kM1);
+            const uint32_t b0 = (w2 & kM0) | ((w3 & kM0) << 8);
+            const uint32_t b1 = ((w2 >> 8) & kM0) | (w3 & kM1);
+            const int wi = k >> 2;
+            buf[0][wi] = (a0 & kLo) | (b0 << 16);
+            buf[1][wi] = (a1 & kLo) | (b1 << 16);
+            buf[2][wi] = (a0 >> 16) | (b0 & kHi);
+            buf[3][wi] = (a1 >> 16) | (b1 & kHi);
+          }
+          if (r4 < len) {
+            const int wi = r4 >> 2;
+            buf[0][wi] = buf[1][wi] = buf[2][wi] = buf[3][wi] = 0;
+            for (int k = r4; k < len; ++k) {
+              const uint32_t w = *reinterpret_cast<const u32a*>(s);
+              s += C;
+              reinterpret_cast<int8_t*>(buf[0])[k] = static_cast<int8_t>(w);
+              reinterpret_cast<int8_t*>(buf[1])[k] = static_cast<int8_t>(w >> 8);
+              reinterpret_cast<int8_t*>(buf[2])[k] = static_cast<int8_t>(w >> 16);
+              reinterpret_cast<int8_t*>(buf[3])[k] = static_cast<int8_t>(w >> 24);
+            }
+          }
+          int8_t* d = dst + c * R + r0;
+          CopyAlignedSrcToAnyDst(d, buf[0], len);
+          CopyAlignedSrcToAnyDst(d + R, buf[1], len);
+          CopyAlignedSrcToAnyDst(d + 2 * R, buf[2], len);
+          CopyAlignedSrcToAnyDst(d + 3 * R, buf[3], len);
+        }
+      }
+    } else {
+      for (int r = 0; r < R; ++r) {
+        const int8_t* s = src + r * C;
+        int8_t* d = dst + r;
+        for (int c = 0; c < C; ++c) d[c * R] = s[c];
+      }
     }
   }
 #if FAST_OPS_SELFTEST
@@ -1490,6 +2013,84 @@ bool TransposeLast2Int8(const RuntimeShape& in_shape, const int8_t* in,
       g_cmp_rows = 1;
       Compare("TRANSPOSE_LAST2", out, g_ref, n);
     }
+  }
+#endif
+  return true;
+}
+
+bool BatchMatMulRow0Int8(const tflite::FullyConnectedParams& params,
+                         const RuntimeShape& lhs_shape, const int8_t* lhs_data,
+                         const RuntimeShape& rhs_shape, const int8_t* rhs_data,
+                         const RuntimeShape& output_shape,
+                         int8_t* output_data) {
+  if (!BatchMatMulRow0Int8Impl(params, lhs_shape, lhs_data, rhs_shape, rhs_data,
+                               output_shape, output_data)) {
+    return false;
+  }
+#if FAST_OPS_SELFTEST
+  auto ref_row0 = [&](const int8_t* l, const int8_t* r, int8_t* o) {
+    const RuntimeShape ext_lhs = RuntimeShape::ExtendedShape(5, lhs_shape);
+    const RuntimeShape ext_rhs = RuntimeShape::ExtendedShape(5, rhs_shape);
+    const int M = ext_lhs.Dims(3);
+    const int K = ext_lhs.Dims(4);
+    const int N = ext_rhs.Dims(4);
+    const int b0_dim = std::max(ext_lhs.Dims(0), ext_rhs.Dims(0));
+    const int b1_dim = std::max(ext_lhs.Dims(1), ext_rhs.Dims(1));
+    const int b2_dim = std::max(ext_lhs.Dims(2), ext_rhs.Dims(2));
+    const int lhs_ext0 = BatchExtent5D(ext_lhs, 0);
+    const int lhs_ext1 = BatchExtent5D(ext_lhs, 1);
+    const int lhs_ext2 = BatchExtent5D(ext_lhs, 2);
+    const int rhs_ext0 = BatchExtent5D(ext_rhs, 0);
+    const int rhs_ext1 = BatchExtent5D(ext_rhs, 1);
+    const int rhs_ext2 = BatchExtent5D(ext_rhs, 2);
+    for (int b0 = 0; b0 < b0_dim; ++b0) {
+      for (int b1 = 0; b1 < b1_dim; ++b1) {
+        for (int b2 = 0; b2 < b2_dim; ++b2) {
+          const int8_t* p = l + b0 * lhs_ext0 + b1 * lhs_ext1 + b2 * lhs_ext2;
+          const int8_t* v = r + b0 * rhs_ext0 + b1 * rhs_ext1 + b2 * rhs_ext2;
+          int8_t* out = o + ((b0 * b1_dim * b2_dim) + b1 * b2_dim + b2) * M * N;
+          for (int i = 0; i < N; ++i) {
+            int32_t total = 0;
+            for (int k = 0; k < K; ++k) {
+              total += (static_cast<int32_t>(v[k * N + i]) +
+                        params.weights_offset) *
+                       (static_cast<int32_t>(p[k]) + params.input_offset);
+            }
+            int32_t s = MultiplyByQuantizedMultiplier(
+                            total, params.output_multiplier,
+                            params.output_shift) +
+                        params.output_offset;
+            out[i] = static_cast<int8_t>(
+                Clamp(s, params.quantized_activation_min,
+                      params.quantized_activation_max));
+          }
+        }
+      }
+    }
+  };
+  const int lsz = lhs_shape.FlatSize();
+  const int rsz = rhs_shape.FlatSize();
+  const int osz = output_shape.FlatSize();
+  if (lsz <= (int)sizeof(g_rnd1) && rsz <= (int)sizeof(g_rnd2) &&
+      osz <= (int)sizeof(g_ref)) {
+    SetCompareShape(output_shape);
+    ref_row0(lhs_data, rhs_data, g_ref);
+    Compare("BMM_ROW0", output_data, g_ref, osz);
+    // Fuzz general multi-valued P path
+    Fill(g_rnd1, lsz);
+    Fill(g_rnd2, rsz);
+    BatchMatMulRow0Int8Impl(params, lhs_shape, g_rnd1, rhs_shape, g_rnd2,
+                            output_shape, g_fast);
+    ref_row0(g_rnd1, g_rnd2, g_ref);
+    Compare("BMM_ROW0(fuzz)", g_fast, g_ref, osz);
+    // Fuzz single-valued + zero P (SWAR) path
+    const int8_t zp = static_cast<int8_t>(-params.input_offset);
+    const int8_t cp = static_cast<int8_t>(zp == 100 ? -50 : 100);
+    for (int i = 0; i < lsz; ++i) g_rnd1[i] = (g_rnd1[i] & 1) ? cp : zp;
+    BatchMatMulRow0Int8Impl(params, lhs_shape, g_rnd1, rhs_shape, g_rnd2,
+                            output_shape, g_fast);
+    ref_row0(g_rnd1, g_rnd2, g_ref);
+    Compare("BMM_ROW0(swar)", g_fast, g_ref, osz);
   }
 #endif
   return true;

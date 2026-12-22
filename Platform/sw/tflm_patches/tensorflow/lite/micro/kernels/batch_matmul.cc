@@ -487,6 +487,33 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   bool adj_y = op_context.params->adj_y;
   bool adj_x = op_context.params->adj_x;
 
+  // AAML: when only row 0 per batch is consumed and neither operand is
+  // transposed, compute P[b, 0, :] * V[b, :, :] directly along V's contiguous
+  // rows, skipping V-transpose and NPU GEMM.
+  if (lhs->type == kTfLiteInt8 && !adj_x && !adj_y && cls_skip::Row0Only() &&
+      op_data->quantization != nullptr) {
+    FullyConnectedParams op_params;
+    op_params.input_offset = -op_data->quantization->lhs_zero_point;
+    op_params.weights_offset = -op_data->quantization->rhs_zero_point;
+    op_params.output_offset = op_data->quantization->output_zero_point;
+    op_params.output_multiplier = op_data->quantization->output_multiplier;
+    op_params.output_shift = op_data->quantization->output_shift;
+    op_params.quantized_activation_min =
+        op_data->quantization->output_activation_min;
+    op_params.quantized_activation_max =
+        op_data->quantization->output_activation_max;
+    op_params.lhs_cacheable = op_data->lhs_is_constant_tensor;
+    op_params.rhs_cacheable = op_data->rhs_is_constant_tensor;
+    if (fast_ops::BatchMatMulRow0Int8(
+            op_params, orig_lhs_shape,
+            tflite::micro::GetTensorData<int8_t>(lhs), orig_rhs_shape,
+            tflite::micro::GetTensorData<int8_t>(rhs),
+            tflite::micro::GetTensorShape(output),
+            tflite::micro::GetTensorData<int8_t>(output))) {
+      return kTfLiteOk;
+    }
+  }
+
   // Compress BatchMatMul when third from last RHS dimension is one.
   int32_t rhs_dims_count = orig_rhs_shape.DimensionsCount();
   int32_t lhs_dims_count = orig_lhs_shape.DimensionsCount();
