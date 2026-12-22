@@ -9,7 +9,7 @@
 //
 // The engine takes operands in place at any byte alignment (see NPU.v
 // header); the driver only copies B when N % TN != 0 would make the engine
-// read more than 4 KiB past it, and returns false when a shape is outside
+// read more than 16 KiB past it, and returns false when a shape is outside
 // what the hardware supports, so the caller can run the reference loop.
 #ifndef PLATFORM_SW_PROJECT_NPU_GEMM_H_
 #define PLATFORM_SW_PROJECT_NPU_GEMM_H_
@@ -21,7 +21,7 @@
 
 // Hardware geometry (must match NPU.v parameters).
 #define NPU_TM 4          // rows of A processed in parallel
-#define NPU_TN 8          // rows of B (output columns) processed in parallel
+#define NPU_TN 13         // rows of B (output columns) processed in parallel
 #define NPU_MAX_M 128     // A buffer rows
 #define NPU_MAX_K 2048    // A/B buffer depth in bytes per row
 

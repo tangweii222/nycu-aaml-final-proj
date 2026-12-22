@@ -39,11 +39,26 @@
 #ifndef PLATFORM_SW_PROJECT_CLS_SKIP_H_
 #define PLATFORM_SW_PROJECT_CLS_SKIP_H_
 
+#include <stdint.h>
+
 namespace cls_skip {
 
 void Plan(const void* model);  // const tflite::Model*
 void EnterNode(int output_tensor);  // node->outputs->data[0]
-int NumOps();             // ops in subgraph 0 once planned, else 0
+int NumOps();
+// For a RESHAPE output read only by the very next op: that op's output tensor
+// (the RESHAPE may then hand its input buffer on instead of copying, if that
+// output does not overlap it), else -1.
+int AliasNext(int reshape_output);
+// For a RESHAPE output: the index of the op just before the RESHAPE when that
+// op (FULLY_CONNECTED or TRANSPOSE, no scratch buffers) writes the RESHAPE's
+// input and only the RESHAPE reads it, else -1. If the RESHAPE's output buffer
+// overlaps no other tensor live at that op (LiveAt), the producer may write
+// straight into it.
+int ForwardAliasProducer(int reshape_output);
+// The tensors other than the RESHAPE's input live at that producer (*tensors,
+// count returned), or -1 when ForwardAliasProducer is -1.
+int ForwardAliasLive(int reshape_output, const int16_t** tensors);             // ops in subgraph 0 once planned, else 0
 int LimitedOps();         // number of ops planned as row-0-only
 bool IsLimited(int op_index);
 void SetEnabled(bool on);  // host test switch (default on)
@@ -67,6 +82,7 @@ struct State {
   bool row0;  // current op only needs index 0 of the second-to-last axis
   bool skip;  // current op's output is never read: do nothing
   bool bcast;  // compute row 0, then copy it to every row
+  int slice0_axis;  // data movement: only index 0 of this output axis is read (-1: all)
   int attn_layers;
   int skipped_count;
 };
@@ -75,6 +91,7 @@ extern State g_state;
 inline bool Row0Only() { return g_state.row0; }
 inline bool SkipNode() { return g_state.skip; }
 inline bool BroadcastRow0() { return g_state.bcast; }
+inline int Slice0Axis() { return g_state.slice0_axis; }
 
 // RAII guard for a kernel's Eval: sets Row0Only() for this node and always
 // clears it on return (early returns included).
@@ -84,6 +101,7 @@ struct NodeScope {
     g_state.row0 = false;
     g_state.skip = false;
     g_state.bcast = false;
+    g_state.slice0_axis = -1;
   }
   NodeScope(const NodeScope&) = delete;
   NodeScope& operator=(const NodeScope&) = delete;

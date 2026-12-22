@@ -121,6 +121,10 @@ static uint32_t op(int f3, int f7, uint32_t rs1, uint32_t rs2) {
   return r;
 }
 
+#ifndef TB_TN
+#define TB_TN 13   // NPU GEMM: B rows (output columns) per tile, must match NPU.v TN
+#endif
+static int rup_tn(int n) { return (n + TB_TN - 1) / TB_TN * TB_TN; }
 struct Case {
   int M, N, K, lda, ldb, ldc; int a_off, b_off, out_off, amin, amax; int32_t mult; int shift; bool bias;
   int Nr = 0, ao = 0, bo = 0, co = 0;   // real N (0 = N), byte offsets of A / B / C
@@ -296,6 +300,8 @@ static bool run_cp_random(int t) {
   alloc_ptr = BASE + 0x10000 + 4 * (rnd() % 1024);
   uint32_t src = alloc(sbytes, 4);
   uint32_t dst = alloc(dbytes + 4 * (rnd() % 1024) + 16, 4) + 4 * (rnd() % 4);
+  // a draw whose buffers do not fit the memory model: draw again
+  if ((uint64_t)(dst - BASE) + dbytes + 64 > mem.size()) return run_cp_random(t);
   for (uint32_t i = src - BASE; i < dst - BASE + dbytes + 64; ++i) mem[i] = rnd();
   char nm[32]; snprintf(nm, sizeof nm, "cp random#%d", t);
   return cp_run(src, dst, 4 * lrw, rr, pr, 4 * lww, rw, pw, nm, false);
@@ -507,7 +513,7 @@ int main(int argc, char** argv) {
     };
     bool ok = run_cp_bert(true);
     for (auto& x : sh) {
-      const int Np = (x.N + 7) / 8 * 8;
+      const int Np = rup_tn(x.N);
       Case c{x.M, Np, x.K, x.K, x.K, x.ldc, 3, -2, -3, -128, 127, 1518500250, -9, false};
       c.Nr = x.N;
       ok &= run_case(c, x.n, false);
@@ -522,7 +528,7 @@ int main(int argc, char** argv) {
   for (int t = 0; t < ncases; ++t) {
     Case c;
     c.M = 1 + rnd() % 128;
-    c.N = 8 * (1 + rnd() % 8);
+    c.N = TB_TN * (1 + rnd() % 8);
     const bool aligned = rnd() % 3 == 0;   // the old (aligned) shapes too
     if (aligned) {
       c.K = 4 * (1 + rnd() % (rnd() % 8 == 0 ? 512 : 64));
@@ -531,7 +537,7 @@ int main(int argc, char** argv) {
     } else {
       c.K = 1 + rnd() % (rnd() % 8 == 0 ? 2048 : 200);
       c.lda = c.K + rnd() % 9; c.ldb = c.K + rnd() % 9;
-      c.Nr = c.N - rnd() % 8;
+      c.Nr = c.N - rnd() % TB_TN;
       c.ldc = c.Nr + rnd() % 9;
       c.ao = rnd() % 4; c.bo = rnd() % 4; c.co = rnd() % 4;
     }
@@ -559,20 +565,22 @@ int main(int argc, char** argv) {
       {"BMM PV   125x64x128", 125, 64, 128, false},
   };
   for (auto& b : bert) {
-    Case c{b.M, b.N, b.K, b.K, b.K, b.N, 5, 0, -3, -128, 127, 1518500250, -9, b.bias};
+    Case c{b.M, rup_tn(b.N), b.K, b.K, b.K, b.N, 5, 0, -3, -128, 127, 1518500250, -9, b.bias};
+    c.Nr = b.N;
     if (run_case(c, b.n, true)) pass++; else fail++;
   }
   {  // attention shapes as the model has them: no padding copies
-    Case qk{125, 128, 64, 64, 64, 125, 5, 3, -3, -128, 127, 1518500250, -9, false};
+    Case qk{125, rup_tn(125), 64, 64, 64, 125, 5, 3, -3, -128, 127, 1518500250, -9, false};
     qk.Nr = 125;                                  // C rows of 125 bytes (unaligned)
     if (run_case(qk, "BMM QK^T 125x125x64 direct", true)) pass++; else fail++;
-    Case pv{125, 64, 125, 125, 125, 64, 5, 3, -3, -128, 127, 1518500250, -9, false};
+    Case pv{125, rup_tn(64), 125, 125, 125, 64, 5, 3, -3, -128, 127, 1518500250, -9, false};
+    pv.Nr = 64;
     pv.ao = 1; pv.bo = 2;                         // K = 125, rows at any byte
     if (run_case(pv, "BMM PV 125x64x125 direct", true)) pass++; else fail++;
     // C row segments straddling a 4 KiB page: every row shifts by one byte
     for (int cp = 4086; cp < 4096; ++cp)
-      for (int nr = 13; nr <= 16; nr += 3) {
-        Case x{24, 16, 33, 35, 33, 4095, 7, -2, 1, -128, 127, 1518500250, -7, true};
+      for (int nr = rup_tn(16) - TB_TN + 1; nr <= 16; nr += 3) {
+        Case x{24, rup_tn(16), 33, 35, 33, 4095, 7, -2, 1, -128, 127, 1518500250, -7, true};
         x.Nr = nr; x.ao = 3; x.bo = 1; x.cpage = cp;
         if (run_case(x, "C across 4 KiB", false)) pass++; else fail++;
       }

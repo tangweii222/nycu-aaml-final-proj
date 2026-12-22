@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "cfu.h"
+#include "npu_cache.h"
 
 NpuCpStats g_npu_cp_stats = {0, 0, 0, 0, 0};
 
@@ -30,6 +31,10 @@ inline void cbo_flush_line(uintptr_t a) {
 }
 template <bool kFlush>
 void cache_range(const void* p, uint32_t bytes) {
+  if (npu_cache_use_walk(kFlush, (uint32_t)bytes)) {
+    npu_dcache_clean_all();
+    return;
+  }
   if (bytes == 0) return;
   uintptr_t s = (uintptr_t)p & ~(kLine - 1);
   const uintptr_t e = (uintptr_t)p + (uintptr_t)bytes;
@@ -75,8 +80,10 @@ bool npu_cp_ok(const void* dst, const void* src, uint32_t len, uint32_t rows,
 }
 
 void npu_cp_cache(const void* src, uint32_t src_bytes, void* dst, uint32_t dst_bytes) {
-  cache_range<false>(src, src_bytes);
-  cache_range<true>(dst, dst_bytes);
+  if (!npu_cache_walk_batch(npu_max_u32(src_bytes, dst_bytes))) {
+    cache_range<false>(src, src_bytes);
+    cache_range<true>(dst, dst_bytes);
+  }
   g_npu_cp_stats.ops++;
 }
 

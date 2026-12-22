@@ -25,6 +25,9 @@ uint32_t npu_sm_stats(const int8_t* row, int depth);
 void npu_sm_out(int8_t* row_out, int32_t sc, int shift);
 // After the CPU wrote an output row itself (fallback), push it to DDR before
 // the engine writes neighbouring bytes.
+// Per-row cache maintenance, for callers that passed 0 bytes to
+// npu_sm_begin() (row subsets): call before npu_sm_stats() of that row.
+void npu_sm_row_cache(const int8_t* row_in, int8_t* row_out, int depth);
 void npu_sm_cpu_row_done(int8_t* row_out, int depth);
 
 struct NpuSmStats {

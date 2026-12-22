@@ -59,11 +59,25 @@ void OpProfiler::Print() const {
   npu_gemm_print_shapes();
   npu_gemm_microbench();
 #endif
+  extern uint64_t g_sm_mean_prof[6];
+  printf("SM rows=%lu stats=%lu recip=%lu out=%lu; MEAN rowsum=%lu finish=%lu\n",
+         (unsigned long)g_sm_mean_prof[3], (unsigned long)g_sm_mean_prof[0],
+         (unsigned long)g_sm_mean_prof[1], (unsigned long)g_sm_mean_prof[2],
+         (unsigned long)g_sm_mean_prof[4], (unsigned long)g_sm_mean_prof[5]);
   extern uint64_t g_softmax_prof[3];
   printf("SOFTMAX phases: tables=%lu max+sum=%lu output=%lu\n", (unsigned long)g_softmax_prof[0],
          (unsigned long)g_softmax_prof[1], (unsigned long)g_softmax_prof[2]);
   printf("NPU SM ops=%u rows=%u cpu_rows=%u\n", (unsigned)g_npu_sm_stats.ops,
          (unsigned)g_npu_sm_stats.rows, (unsigned)g_npu_sm_stats.cpu_rows);
+#if NPU_OP_PROFILE
+  {
+    extern uint64_t g_npu_ew_prof[5];
+    printf("NPU EW table copy=%lu\n", (unsigned long)g_npu_ew_prof[4]);
+    printf("NPU EW phases: cache=%lu run=%lu big_elems=%lu big_run=%lu\n",
+           (unsigned long)g_npu_ew_prof[0], (unsigned long)g_npu_ew_prof[1],
+           (unsigned long)g_npu_ew_prof[2], (unsigned long)g_npu_ew_prof[3]);
+  }
+#endif
   printf("NPU EW calls=%u rejects=%u elems=%lu\n", (unsigned)g_npu_ew_stats.calls,
          (unsigned)g_npu_ew_stats.rejects, (unsigned long)g_npu_ew_stats.elems);
   printf("NPU CP ops=%u runs=%u sum_runs=%u rejects=%u KiB=%u\n", (unsigned)g_npu_cp_stats.ops,

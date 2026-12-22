@@ -6,14 +6,19 @@
 #define NDEBUG 1
 #endif
 #include "fast_ops.h"
+#include "fast_recip.h"
 
 #include "cls_skip.h"
+#include "npu_cache.h"
 #include "npu_cp.h"
 #include "npu_ew.h"
+#include "npu_gemm.h"
 #include "npu_sm.h"
 #if NPU_OP_PROFILE
 #include "perf.h"
 uint64_t g_softmax_prof[3];  // table build, max+sum, output
+// NPU softmax rows: [0] stats, [1] reciprocal, [2] out, [3] rows; MEAN: [4] row sums, [5] finish
+uint64_t g_sm_mean_prof[6];
 #define SM_T() perf_get_mcycle64()
 #else
 #define SM_T() 0ull
@@ -30,6 +35,9 @@ uint64_t g_softmax_prof[3];  // table build, max+sum, output
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+#include <cmath>
 
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/add.h"
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/mul.h"
@@ -469,15 +477,84 @@ void RunWalkLut(const Walk& w, const int8_t* d1, const int8_t* d2, int8_t* out,
   RunWalk(w, d1, d2, out, f);
 }
 
+// Output LUTs of ops with a single-value operand, kept per (op parameters,
+// which side, value): an op whose scalar is a constant (LayerNorm's "+ eps")
+// gets its table in Prepare (PrewarmScalar*) and Eval only looks up.
+constexpr int kScFKey = 14;              // op family + parameters
+constexpr int kScKey = kScFKey + 2;      // + side, value
+constexpr int kScCache = 64;
+static int32_t s_sc_key[kScCache][kScKey];
+static int8_t s_sc_lut[kScCache][256];
+static uint8_t s_sc_used[kScCache];
+// side: 2 = operand 2 is the scalar, 1 = operand 1. Returns lut + 128 (index
+// by the other operand), or nullptr: not cached and build == false, or full.
+template <typename F>
+static const int8_t* ScalarLut(const int32_t* fkey, int side, int8_t sv, const F& f,
+                               bool build) {
+  int32_t key[kScKey];
+  memcpy(key, fkey, kScFKey * sizeof(int32_t));
+  key[kScFKey] = side;
+  key[kScFKey + 1] = sv;
+  uint32_t h = 0x811C9DC5u;
+  for (int i = 0; i < kScKey; ++i) h = (h ^ (uint32_t)key[i]) * 0x01000193u;
+  h ^= h >> 13;
+  for (int probe = 0; probe < 8; ++probe) {
+    const int i = (int)((h + (uint32_t)probe) & (kScCache - 1));
+    if (s_sc_used[i]) {
+      if (memcmp(s_sc_key[i], key, sizeof(key)) == 0) return s_sc_lut[i] + 128;
+      continue;
+    }
+    if (!build) return nullptr;
+    int8_t* L = s_sc_lut[i];
+    for (int v = -128; v < 128; ++v)
+      L[v + 128] = side == 2 ? f((int8_t)v, sv) : f(sv, (int8_t)v);
+    memcpy(s_sc_key[i], key, sizeof(key));
+    s_sc_used[i] = 1;
+    return L + 128;
+  }
+  return nullptr;
+}
+
 // When one operand is a single value, the op is a 256-entry function of the
-// other operand: tabulate it with the exact per-element function.
+// other operand: tabulate it with the exact per-element function. fkey
+// (kScFKey ints identifying f) keeps the table in ScalarLut's cache.
 template <typename F>
 bool TryScalar(const Walk& w, const RuntimeShape& s1, const int8_t* d1,
                const RuntimeShape& s2, const int8_t* d2, int flat,
-               int8_t* out, const F& f) {
+               int8_t* out, const F& f, const int32_t* fkey = nullptr) {
   int8_t lut[256];
   const int8_t* L = lut + 128;
   const bool full = (w.rows2 == w.ext[2]);
+  if (fkey != nullptr) {
+    const int side = (s2.FlatSize() == 1 && s1.FlatSize() == flat)   ? 2
+                     : (s1.FlatSize() == 1 && s2.FlatSize() == flat) ? 1
+                                                                     : 0;
+    if (side != 0) {
+      const int8_t sv = side == 2 ? d2[0] : d1[0];
+      const int8_t* C = ScalarLut(fkey, side, sv, f, flat >= 256);
+      if (C != nullptr) {
+        const int8_t* v = side == 2 ? d1 : d2;
+        if (full) {
+          Map1(v, out, flat, [C](int, int8_t x) -> int8_t { return C[x]; });
+        } else if (side == 2) {
+          RunWalk(w, d1, d2, out, [C](int8_t a, int8_t) -> int8_t { return C[a]; });
+        } else {
+          RunWalk(w, d1, d2, out, [C](int8_t, int8_t b) -> int8_t { return C[b]; });
+        }
+        return true;
+      }
+    }
+  }
+  // Fewer elements than LUT entries: evaluate them directly.
+  if (flat < 256 && full &&
+      ((s2.FlatSize() == 1 && s1.FlatSize() == flat) ||
+       (s1.FlatSize() == 1 && s2.FlatSize() == flat))) {
+    const bool b_scalar = s2.FlatSize() == 1;
+    const int8_t sv = b_scalar ? d2[0] : d1[0];
+    const int8_t* v = b_scalar ? d1 : d2;
+    for (int i = 0; i < flat; ++i) out[i] = b_scalar ? f(v[i], sv) : f(sv, v[i]);
+    return true;
+  }
   if (s2.FlatSize() == 1 && s1.FlatSize() == flat) {
     const int8_t bv = d2[0];
     for (int v = -128; v < 128; ++v) lut[v + 128] = f((int8_t)v, bv);
@@ -595,6 +672,91 @@ inline int8_t FinishAddLike(int32_t s1, int32_t s2, const ArithmeticParams& p) {
       Clamp(r, p.quantized_activation_min, p.quantized_activation_max));
 }
 
+// ScaledInput() over all 256 int8 values for one input side. The table depends
+// only on (offset, left_shift, multiplier, shift), i.e. on the node, so it is
+// built once per distinct parameter set and kept (open-addressed hash in
+// .bss; when full, the table is simply rebuilt into scratch every time).
+struct SideKey {
+  int32_t off, ls, mult, shift;
+};
+constexpr int kSideCache = 256;
+static SideKey s_side_key[kSideCache];
+static uint8_t s_side_used[kSideCache];
+alignas(32) static int32_t s_side_tab[kSideCache][256];
+alignas(32) static int32_t s_side_scratch[256];
+
+static const int32_t* SideTable(int32_t off, int ls, int32_t mult, int shift) {
+  uint32_t h = (uint32_t)off * 0x9E3779B1u ^ (uint32_t)ls * 0x85EBCA77u ^
+               (uint32_t)mult * 0xC2B2AE3Du ^ (uint32_t)shift * 0x27D4EB2Fu;
+  h ^= h >> 15;
+  for (int probe = 0; probe < 8; ++probe) {
+    const int i = (int)((h + (uint32_t)probe) & (kSideCache - 1));
+    SideKey& k = s_side_key[i];
+    if (s_side_used[i]) {
+      if (k.off == off && k.ls == ls && k.mult == mult && k.shift == shift)
+        return s_side_tab[i];
+      continue;
+    }
+    for (int v = -128; v < 128; ++v)
+      s_side_tab[i][v + 128] = ScaledInput((int8_t)v, off, ls, mult, shift);
+    k.off = off; k.ls = ls; k.mult = mult; k.shift = shift;
+    s_side_used[i] = 1;
+    return s_side_tab[i];
+  }
+  for (int v = -128; v < 128; ++v)
+    s_side_scratch[v + 128] = ScaledInput((int8_t)v, off, ls, mult, shift);
+  return s_side_scratch;
+}
+
+// NPU element-wise tables (T1 then T2, 512 int32) kept per parameter set, so
+// an op whose tables were built before hands the NPU a pointer and touches no
+// table data on the CPU. key[0] tags the op family. When the cache is full,
+// EwTabSlot returns nullptr and the caller builds the tables on its stack.
+constexpr int kEwTabCache = 256;
+constexpr int kEwTabKey = 8;
+static int32_t s_ewtab_key[kEwTabCache][kEwTabKey];
+static uint8_t s_ewtab_used[kEwTabCache];
+alignas(32) static int32_t s_ewtab[kEwTabCache][512];
+
+static int32_t* EwTabSlot(const int32_t (&key)[kEwTabKey], bool* fresh) {
+  uint32_t h = 0x811C9DC5u;
+  for (int i = 0; i < kEwTabKey; ++i) h = (h ^ (uint32_t)key[i]) * 0x01000193u;
+  h ^= h >> 13;
+  for (int probe = 0; probe < 8; ++probe) {
+    const int i = (int)((h + (uint32_t)probe) & (kEwTabCache - 1));
+    if (s_ewtab_used[i]) {
+      if (memcmp(s_ewtab_key[i], key, sizeof(key)) == 0) {
+        *fresh = false;
+        return s_ewtab[i];
+      }
+      continue;
+    }
+    memcpy(s_ewtab_key[i], key, sizeof(key));
+    s_ewtab_used[i] = 1;
+    *fresh = true;
+    return s_ewtab[i];
+  }
+  return nullptr;
+}
+
+// T1 / T2 of AddLike's NPU path: ScaledInput of each side (any K).
+void FillAddLikeTables(int32_t* tab, int32_t in1_off, int32_t in1_mult, int in1_shift,
+                       int32_t in2_off, int32_t in2_mult, int in2_shift, int left_shift) {
+  memcpy(tab, SideTable(in1_off, left_shift, in1_mult, in1_shift), 256 * sizeof(int32_t));
+  memcpy(tab + 256, SideTable(in2_off, left_shift, in2_mult, in2_shift),
+         256 * sizeof(int32_t));
+}
+
+template <AddKind K>
+static void AddLikeScalarKey(const ArithmeticParams& p, int32_t* k) {
+  const int32_t v[kScFKey] = {10 + static_cast<int32_t>(K), p.input1_offset,
+                              p.input1_multiplier, p.input1_shift, p.input2_offset,
+                              p.input2_multiplier, p.input2_shift, p.left_shift,
+                              p.output_offset, p.output_multiplier, p.output_shift,
+                              p.quantized_activation_min, p.quantized_activation_max, 0};
+  memcpy(k, v, sizeof(v));
+}
+
 template <AddKind K>
 bool AddLike(const ArithmeticParams& p, const RuntimeShape& s1,
              const int8_t* d1, const RuntimeShape& s2, const int8_t* d2,
@@ -603,25 +765,22 @@ bool AddLike(const ArithmeticParams& p, const RuntimeShape& s1,
   if (!MakeWalk(s1, s2, so, &w)) return false;
   const int flat = FlatOf(w);
 
-  auto direct = [&p](int8_t a, int8_t b) -> int8_t {
-    return FinishAddLike<K>(
-        ScaledInput(a, p.input1_offset, p.left_shift, p.input1_multiplier,
-                    p.input1_shift),
-        ScaledInput(b, p.input2_offset, p.left_shift, p.input2_multiplier,
-                    p.input2_shift),
-        p);
-  };
   {
     EwPlan ep;
     Requant chk;
     if (PlanNpuEw(w, d1, d2, &ep) &&
         Requant::FromSmallerThanOne(p.output_multiplier, p.output_shift, &chk)) {
-      int32_t tab[512];
-      for (int v = -128; v < 128; ++v) {
-        tab[v + 128] = ScaledInput((int8_t)v, p.input1_offset, p.left_shift,
-                                   p.input1_multiplier, p.input1_shift);
-        tab[256 + v + 128] = ScaledInput((int8_t)v, p.input2_offset, p.left_shift,
-                                         p.input2_multiplier, p.input2_shift);
+      // T1 / T2 = ScaledInput of each side; they do not depend on K.
+      const int32_t key[kEwTabKey] = {1, p.input1_offset, p.input1_multiplier, p.input1_shift,
+                                      p.input2_offset, p.input2_multiplier, p.input2_shift,
+                                      p.left_shift};
+      bool fresh = true;
+      int32_t stack_tab[512];
+      int32_t* tab = EwTabSlot(key, &fresh);
+      if (tab == nullptr) tab = stack_tab;
+      if (fresh) {
+        FillAddLikeTables(tab, p.input1_offset, p.input1_multiplier, p.input1_shift,
+                          p.input2_offset, p.input2_multiplier, p.input2_shift, p.left_shift);
       }
       const int op = K == AddKind::kAdd ? kNpuEwAdd
                      : K == AddKind::kSub ? kNpuEwSub : kNpuEwSqDiff;
@@ -635,21 +794,20 @@ bool AddLike(const ArithmeticParams& p, const RuntimeShape& s1,
       }
     }
   }
-  if (TryScalar(w, s1, d1, s2, d2, flat, out, direct)) return true;
+  // Per-side ScaledInput tables, cached per parameter set (SideTable).
+  const int32_t* const S1 =
+      SideTable(p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift) + 128;
+  const int32_t* const S2 =
+      SideTable(p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift) + 128;
+  auto direct = [&p, S1, S2](int8_t a, int8_t b) -> int8_t {
+    return FinishAddLike<K>(S1[a], S2[b], p);
+  };
+  int32_t fkey[kScFKey];
+  AddLikeScalarKey<K>(p, fkey);
+  if (TryScalar(w, s1, d1, s2, d2, flat, out, direct, fkey)) return true;
 
-  if (flat < kTableMinElems) {
-    RunWalk(w, d1, d2, out, direct);
-    return true;
-  }
-  int32_t t1[256], t2[256];
-  for (int v = -128; v < 128; ++v) {
-    t1[v + 128] = ScaledInput((int8_t)v, p.input1_offset, p.left_shift,
-                              p.input1_multiplier, p.input1_shift);
-    t2[v + 128] = ScaledInput((int8_t)v, p.input2_offset, p.left_shift,
-                              p.input2_multiplier, p.input2_shift);
-  }
-  const int32_t* T1 = t1 + 128;
-  const int32_t* T2 = t2 + 128;
+  const int32_t* T1 = S1;
+  const int32_t* T2 = S2;
   Requant rq;
   if (!Requant::FromSmallerThanOne(p.output_multiplier, p.output_shift, &rq)) {
     RunWalk(w, d1, d2, out, [&p, T1, T2](int8_t a, int8_t b) -> int8_t {
@@ -660,6 +818,23 @@ bool AddLike(const ArithmeticParams& p, const RuntimeShape& s1,
   auto f = [&p, &rq, T1, T2](int8_t a, int8_t b) -> int8_t {
     return FinishAddLikeFast<K>(T1[a], T2[b], rq, p);
   };
+  // Elements actually computed (row-0-only ops compute one row per block,
+  // though flat counts them all): few of them, so no tables. Neighbouring
+  // elements often repeat the same operand pair (e.g. a constant row plus the
+  // attention mask): keep the last result.
+  if (w.ext[0] * w.ext[1] * w.rows2 * w.ext[3] < kTableMinElems) {
+    int la = 1000, lb = 1000;
+    int8_t lr = 0;
+    RunWalk(w, d1, d2, out, [&](int8_t a, int8_t b) -> int8_t {
+      if (a != la || b != lb) {
+        la = a;
+        lb = b;
+        lr = f(a, b);
+      }
+      return lr;
+    });
+    return true;
+  }
   // Row / column tables first: filling them with f directly is cheaper than
   // building a step table (measured on the board).
   if (TryWalkLut(w, d1, d2, out, f)) return true;
@@ -757,31 +932,46 @@ static bool SquaredDifferenceInt8Impl(const ArithmeticParams& p, const RuntimeSh
   return AddLike<AddKind::kSqDiff>(p, s1, d1, s2, d2, so, out);
 }
 
+// One int8 MUL element, exactly as reference_integer_ops::MulElementwise.
+static inline int8_t MulOne(const ArithmeticParams& p, int8_t a, int8_t b) {
+  const int32_t v1 = p.input1_offset + a;
+  const int32_t v2 = p.input2_offset + b;
+  const int32_t r =
+      p.output_offset +
+      MultiplyByQuantizedMultiplier(v1 * v2, p.output_multiplier, p.output_shift);
+  return static_cast<int8_t>(
+      Clamp(r, p.quantized_activation_min, p.quantized_activation_max));
+}
+static void MulScalarKey(const ArithmeticParams& p, int32_t* k) {
+  const int32_t v[kScFKey] = {20, p.input1_offset, p.input2_offset, p.output_offset,
+                              p.output_multiplier, p.output_shift,
+                              p.quantized_activation_min, p.quantized_activation_max,
+                              0, 0, 0, 0, 0, 0};
+  memcpy(k, v, sizeof(v));
+}
+
 static bool MulInt8Impl(const ArithmeticParams& p, const RuntimeShape& s1,
              const int8_t* d1, const RuntimeShape& s2, const int8_t* d2,
              const RuntimeShape& so, int8_t* out) {
   Walk w;
   if (!MakeWalk(s1, s2, so, &w)) return false;
   const int flat = FlatOf(w);
-  auto f = [&p](int8_t a, int8_t b) -> int8_t {
-    const int32_t v1 = p.input1_offset + a;
-    const int32_t v2 = p.input2_offset + b;
-    const int32_t r =
-        p.output_offset +
-        MultiplyByQuantizedMultiplier(v1 * v2, p.output_multiplier,
-                                      p.output_shift);
-    return static_cast<int8_t>(
-        Clamp(r, p.quantized_activation_min, p.quantized_activation_max));
-  };
+  auto f = [&p](int8_t a, int8_t b) -> int8_t { return MulOne(p, a, b); };
   {
     EwPlan ep;
     Requant chk;
     if (PlanNpuEw(w, d1, d2, &ep) &&
         Requant::FromShift(p.output_multiplier, p.output_shift, &chk)) {
-      int32_t tab[512];
-      for (int v = -128; v < 128; ++v) {
-        tab[v + 128] = p.input1_offset + v;
-        tab[256 + v + 128] = p.input2_offset + v;
+      const int32_t key[kEwTabKey] = {2, p.input1_offset, p.input2_offset, 0, 0, 0, 0, 0};
+      bool fresh = true;
+      int32_t stack_tab[512];
+      int32_t* tab = EwTabSlot(key, &fresh);
+      if (tab == nullptr) tab = stack_tab;
+      if (fresh) {
+        for (int v = -128; v < 128; ++v) {
+          tab[v + 128] = p.input1_offset + v;
+          tab[256 + v + 128] = p.input2_offset + v;
+        }
       }
       if (npu_ew_int8(kNpuEwMul, ep.a, ep.b, ep.cols, out, ep.n, tab,
                       p.output_multiplier, p.output_shift, p.output_offset,
@@ -793,7 +983,9 @@ static bool MulInt8Impl(const ArithmeticParams& p, const RuntimeShape& s1,
       }
     }
   }
-  if (TryScalar(w, s1, d1, s2, d2, flat, out, f)) return true;
+  int32_t fkey[kScFKey];
+  MulScalarKey(p, fkey);
+  if (TryScalar(w, s1, d1, s2, d2, flat, out, f, fkey)) return true;
   Requant rq;
   if (!Requant::FromShift(p.output_multiplier, p.output_shift, &rq)) {
     RunWalk(w, d1, d2, out, f);
@@ -806,6 +998,19 @@ static bool MulInt8Impl(const ArithmeticParams& p, const RuntimeShape& s1,
     const int32_t r = oo + rq.Apply((o1 + a) * (o2 + b));
     return static_cast<int8_t>(Clamp(r, lo, hi));
   };
+  if (w.ext[0] * w.ext[1] * w.rows2 * w.ext[3] < kTableMinElems) {  // as in AddLike
+    int la = 1000, lb = 1000;
+    int8_t lr = 0;
+    RunWalk(w, d1, d2, out, [&](int8_t a, int8_t b) -> int8_t {
+      if (a != la || b != lb) {
+        la = a;
+        lb = b;
+        lr = fm(a, b);
+      }
+      return lr;
+    });
+    return true;
+  }
   if (TryWalkLut(w, d1, d2, out, fm)) return true;
   if (w.ext[0] * w.ext[1] * w.rows2 * w.ext[3] >= kStepMinElems) {
     const int64_t c4[4] = {(int64_t)(o1 - 128) * (o2 - 128), (int64_t)(o1 - 128) * (o2 + 127),
@@ -878,6 +1083,199 @@ inline int32_t RowSum(const int8_t* x, int n) {
 alignas(32) static int32_t s_mean_sums[1024];
 #endif
 
+// ---------------------------------------------------------------------------
+// MEAN finalize without soft-float (rv32im has no FPU: one float row costs
+// ~1.9 K cycles, 125 rows per MEAN). TFLM computes, in float,
+//   t = round((float)sum / depth * scale + bias) + out_zp, clamped to int8.
+// With depth a power of two sum / depth is exact, so the exact real value is
+//   r = sum * scale / depth + bias,
+// computable exactly in int64 fixed point from the floats' mantissas and
+// exponents. The two float roundings (product, then sum) move the value by at
+// most 2^-24 |sum * scale / depth| + 2^-24 |t1 + bias| <= 2^-23 (|t1| + |r|).
+// If r is farther than that (plus the fixed-point floor errors) from every
+// k + 0.5, the float value rounds to the same integer as r, so the result is
+// round(r) exactly; otherwise (rare) the caller runs the float code.
+struct MeanFinishFast {
+  static constexpr int kF = 24;  // fractional bits
+  bool ok = false;
+  int32_t ms = 0;  // scale mantissa (signed)
+  int sh1 = 0;     // sum * ms << sh1 (or >> -sh1) = sum * scale / depth
+  int64_t t2 = 0;  // bias in fixed point
+  int32_t zp = 0;
+
+  static bool Decompose(float f, int32_t* m, int* e) {
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    int ex = (b >> 23) & 255;
+    uint32_t fr = b & 0x7FFFFFu;
+    if (ex == 255) return false;
+    if (ex == 0) {
+      if (fr == 0) { *m = 0; *e = 0; return true; }
+      ex = 1;
+    } else {
+      fr |= 0x800000u;
+    }
+    *m = (b >> 31) ? -(int32_t)fr : (int32_t)fr;
+    *e = ex - 150;
+    return true;
+  }
+  static int64_t Shift(int64_t v, int sh) { return sh >= 0 ? v * ((int64_t)1 << sh) : v >> -sh; }
+
+  MeanFinishFast(int depth, float scale, float bias, int32_t out_zp) {
+    if (depth <= 0 || (depth & (depth - 1)) || depth > (1 << 16)) return;
+    int lg = 0;
+    while ((1 << lg) < depth) ++lg;
+    int es, eb;
+    int32_t mb;
+    if (!Decompose(scale, &ms, &es) || !Decompose(bias, &mb, &eb)) return;
+    sh1 = es - lg + kF;
+    const int sh2 = eb + kF;
+    // |sum * ms| < 2^(17+24); keep every term below 2^61.
+    if (sh1 > 20 || sh1 < -60 || sh2 > 36 || sh2 < -60) return;
+    t2 = Shift(mb, sh2);
+    zp = out_zp;
+    ok = true;
+  }
+  // true and *out = the int8 result, or false when r is too close to a tie.
+  bool Eval(int32_t sum, int8_t* out) const {
+    const int64_t t1 = Shift((int64_t)sum * ms, sh1);
+    const int64_t r = t1 + t2;
+    const int64_t at1 = t1 < 0 ? -t1 : t1, ar = r < 0 ? -r : r;
+    const int64_t margin = ((at1 + ar) >> 23) + 8;
+    const int64_t half = (int64_t)1 << (kF - 1);
+    const int64_t n = (r + half) >> kF;          // nearest integer (floor of r + 0.5)
+    const int64_t lo = r - ((n << kF) - half);   // distance to n - 0.5
+    const int64_t hi = ((n << kF) + half) - r;   // distance to n + 0.5
+    if (lo <= margin || hi <= margin) return false;
+    int64_t v = n + zp;
+    if (v > 127) v = 127;
+    if (v < -128) v = -128;
+    *out = (int8_t)v;
+    return true;
+  }
+};
+
+// The reference's finish of a quantized int8 mean (QuantizedMeanOrSum).
+static int8_t MeanRefFinish(int32_t sum, int depth, float scale, float bias, int32_t out_zp) {
+  float float_mean = static_cast<float>(sum) / static_cast<float>(depth);
+  float result = tflite::TfLiteMin(
+      tflite::TfLiteRound(float_mean * scale + bias) + out_zp,
+      static_cast<float>(std::numeric_limits<int8_t>::max()));
+  result = tflite::TfLiteMax(
+      result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+  return static_cast<int8_t>(result);
+}
+
+// MeanRefFinish is non-decreasing in sum (scale > 0; every float step is
+// monotonic), so it is a step function: thr[j] = the smallest row sum whose
+// output is >= j - 128 (thr[0] = the smallest sum; hi + 1 when no sum
+// reaches it). The output is then (largest j with sum >= thr[j]) - 128: an
+// 8-step search. Built in Prepare (PrewarmMeanInt8), per parameter set.
+struct MeanThr {
+  int32_t depth, zp;
+  uint32_t scale_bits, bias_bits;
+  int32_t thr[256];
+  // Estimate of j (as in thr): j0 + (((sum - c0) * emul) >> eshift), 32-bit:
+  // c0 = thr[j0] is a transition inside the unclamped range, emul ~
+  // scale / depth << eshift. MeanThrEval then corrects it against thr.
+  int32_t c0, j0, emul, eshift;
+};
+constexpr int kMeanThrCache = 64;
+static MeanThr s_mthr[kMeanThrCache];
+static uint8_t s_mthr_used[kMeanThrCache];
+static const MeanThr* MeanThrFor(int depth, float scale, float bias, int32_t zp, bool build) {
+  if (!(scale > 0.0f) || depth <= 0 || depth > (1 << 16)) return nullptr;
+  uint32_t sb, bb;
+  memcpy(&sb, &scale, 4);
+  memcpy(&bb, &bias, 4);
+  uint32_t h = 0x811C9DC5u;
+  h = (h ^ (uint32_t)depth) * 0x01000193u;
+  h = (h ^ (uint32_t)zp) * 0x01000193u;
+  h = (h ^ sb) * 0x01000193u;
+  h = (h ^ bb) * 0x01000193u;
+  h ^= h >> 13;
+  for (int probe = 0; probe < 8; ++probe) {
+    const int i = (int)((h + (uint32_t)probe) & (kMeanThrCache - 1));
+    MeanThr& m = s_mthr[i];
+    if (s_mthr_used[i]) {
+      if (m.depth == depth && m.zp == zp && m.scale_bits == sb && m.bias_bits == bb) return &m;
+      continue;
+    }
+    if (!build) return nullptr;
+    const int32_t lo = -128 * depth, hi = 127 * depth;
+    auto F = [&](int32_t sum) -> int { return MeanRefFinish(sum, depth, scale, bias, zp); };
+    m.thr[0] = lo;
+    int32_t prev = lo;
+    for (int j = 1; j < 256; ++j) {
+      const int v = j - 128;
+      // smallest s in [prev, hi] with F(s) >= v, or hi + 1
+      int32_t c;
+      if (F(hi) < v) {
+        c = hi + 1;
+      } else {
+        // estimate, then settle with the exact function
+        const double est = (static_cast<double>(v) - zp - 0.5 - bias) * depth / scale;
+        c = est <= prev ? prev : est >= hi ? hi : static_cast<int32_t>(std::ceil(est));
+        int steps = 0;
+        while (c > prev && F(c - 1) >= v && ++steps < 16) --c;
+        while (F(c) < v && ++steps < 32) ++c;
+        if (steps >= 16 || (c > prev && F(c - 1) >= v) || F(c) < v) {
+          int32_t a = prev, b = hi;  // binary search: F(b) >= v
+          while (a < b) {
+            const int32_t mid = a + (b - a) / 2;
+            if (F(mid) >= v) b = mid; else a = mid + 1;
+          }
+          c = a;
+        }
+      }
+      m.thr[j] = c;
+      prev = c > hi ? hi : c;
+    }
+    {
+      // j(sum) ~ j0 + (sum - c0) * scale / depth around a reachable
+      // transition c0 = thr[j0] (the middle one); |sum - c0| <= 255 * depth,
+      // so |(sum - c0) * emul| < 2^31 needs emul < 2^31 / (256 * depth).
+      int jf = -1, jl = -1;
+      for (int j = 1; j < 256; ++j) {
+        if (m.thr[j] > lo && m.thr[j] <= hi) {
+          if (jf < 0) jf = j;
+          jl = j;
+        }
+      }
+      const double r = static_cast<double>(scale) / depth;
+      const double lim = 2147483647.0 / (256.0 * depth);
+      int f = 30;
+      while (f > 0 && r * std::ldexp(1.0, f) >= lim) --f;
+      m.eshift = f;
+      if (jf < 0) {  // one output for every sum
+        m.j0 = 0;
+        while (m.j0 < 255 && lo >= m.thr[m.j0 + 1]) ++m.j0;
+        m.c0 = lo;
+        m.emul = 0;
+      } else {
+        m.j0 = (jf + jl) / 2;
+        m.c0 = m.thr[m.j0];
+        m.emul = static_cast<int32_t>(r * std::ldexp(1.0, f));  // estimate only
+      }
+    }
+    m.depth = depth;
+    m.zp = zp;
+    m.scale_bits = sb;
+    m.bias_bits = bb;
+    s_mthr_used[i] = 1;
+    return &m;
+  }
+  return nullptr;
+}
+static inline int8_t MeanThrEval(const MeanThr& m, int32_t sum) {
+  int j = m.j0 + (((sum - m.c0) * m.emul) >> m.eshift);
+  j = j < 0 ? 0 : j > 255 ? 255 : j;
+  // exact: the largest j with sum >= thr[j] (thr[0] = the smallest sum)
+  while (j < 255 && sum >= m.thr[j + 1]) ++j;
+  while (j > 0 && sum < m.thr[j]) --j;
+  return static_cast<int8_t>(j - 128);
+}
+
 static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
               const int* axis, int num_axis, int8_t* out, bool quantized,
               int32_t in_zp, float in_scale, int32_t out_zp, float out_scale) {
@@ -896,9 +1294,57 @@ static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
   // [CLS] skipping: only index 0 of the second-to-last axis is consumed.
   const int row_period =
       (cls_skip::Row0Only() && in_ndims >= 2) ? in_dims[in_ndims - 2] : 1;
+  const MeanFinishFast fin(depth, scale, bias, out_zp);
+  const MeanThr* const mthr = quantized ? MeanThrFor(depth, scale, bias, out_zp, false) : nullptr;
+#if FAST_OPS_SELFTEST
+  if (mthr != nullptr) {  // every possible row sum, against the reference finish
+    static long s_thr_checked = 0, s_thr_calls = 0;
+    for (int32_t sum = -128 * depth; sum <= 127 * depth; ++sum) {
+      if (MeanThrEval(*mthr, sum) != MeanRefFinish(sum, depth, scale, bias, out_zp)) {
+        fprintf(stderr, "FAST_OPS MISMATCH MEAN thr sum=%d\n", (int)sum);
+        abort();
+      }
+      ++s_thr_checked;
+    }
+    if (++s_thr_calls % 34 == 0)
+      fprintf(stderr, "MEAN thr self-test: %ld calls, %ld sums\n", s_thr_calls, s_thr_checked);
+  }
+#endif
+#if FAST_OPS_SELFTEST
+  if (quantized && fin.ok) {  // every possible row sum, against TFLM's float code
+    static long s_fast = 0, s_slow = 0, s_calls = 0;
+    for (int32_t sum = -128 * depth; sum <= 127 * depth; ++sum) {
+      float float_mean = static_cast<float>(sum) / static_cast<float>(depth);
+      float result = tflite::TfLiteMin(
+          tflite::TfLiteRound(float_mean * scale + bias) + out_zp,
+          static_cast<float>(std::numeric_limits<int8_t>::max()));
+      result = tflite::TfLiteMax(
+          result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+      const int8_t ref = static_cast<int8_t>(result);
+      int8_t v;
+      if (fin.Eval(sum, &v)) {
+        if (v != ref) {
+          fprintf(stderr, "FAST_OPS MISMATCH MEAN finish sum=%d fast=%d ref=%d\n",
+                  (int)sum, v, ref);
+          abort();
+        }
+        ++s_fast;
+      } else {
+        ++s_slow;
+      }
+    }
+    if (++s_calls % 34 == 0)
+      fprintf(stderr, "MEAN finish self-test: %ld calls, %ld exact-int, %ld float fallback\n",
+              s_calls, s_fast, s_slow);
+  }
+#endif
   auto finish = [&](int r, int32_t sum) {
-    if (!quantized) {
+    if (mthr != nullptr) {
+      out[r] = MeanThrEval(*mthr, sum);
+    } else if (!quantized) {
       out[r] = static_cast<int8_t>(sum / static_cast<int32_t>(depth));
+    } else if (fin.ok && fin.Eval(sum, &out[r])) {
+      // exact integer path (MeanFinishFast)
     } else {
       float float_mean =
           static_cast<float>(sum) / static_cast<float>(depth);
@@ -919,22 +1365,90 @@ static bool MeanInt8Impl(const int8_t* in, const int* in_dims, int in_ndims,
     bool ok = true;
     for (int k0 = 0; k0 < nrows && ok; k0 += 1024) {
       const int n = nrows - k0 < 1024 ? nrows - k0 : 1024;
+      const uint64_t pm0 = SM_T();
       ok = npu_cp_rowsum(in + static_cast<size_t>(k0) * step * depth, depth, n,
                          static_cast<uint32_t>(step * depth), s_mean_sums);
-      if (ok)
+      const uint64_t pm1 = SM_T();
+      if (ok && mthr != nullptr) {
+#if defined(HOST_SIM) && defined(MEANEST_PROBE)
+        {
+          static long calls = 0, rows = 0, steps = 0;
+          for (int k = 0; k < n; ++k) {
+            const int32_t sum = s_mean_sums[k];
+            int j = mthr->j0 + (((sum - mthr->c0) * mthr->emul) >> mthr->eshift);
+            j = j < 0 ? 0 : j > 255 ? 255 : j;
+            const int j_in = j;
+            while (j < 255 && sum >= mthr->thr[j + 1]) ++j;
+            while (j > 0 && sum < mthr->thr[j]) --j;
+            steps += j > j_in ? j - j_in : j_in - j;
+            ++rows;
+          }
+          if (++calls % 34 == 1) fprintf(stderr, "MEANEST calls=%ld rows=%ld steps=%ld\n", calls, rows, steps);
+        }
+#endif
+        int8_t* o = out + static_cast<size_t>(k0) * step;
+        for (int k = 0; k < n; ++k, o += step) *o = MeanThrEval(*mthr, s_mean_sums[k]);
+      } else if (ok) {
         for (int k = 0; k < n; ++k) finish((k0 + k) * step, s_mean_sums[k]);
+      }
+#if NPU_OP_PROFILE
+      g_sm_mean_prof[4] += pm1 - pm0; g_sm_mean_prof[5] += SM_T() - pm1;
+#endif
+      (void)pm0; (void)pm1;
     }
     if (ok) return true;   // a refused chunk: the CPU loop below redoes every row
   }
 #endif
-  for (int r = 0; r < rows; ++r) {
-    if (row_period > 1 && r % row_period != 0) continue;
+  // every row_period-th row (no division: this CPU's divider is slow)
+  for (int r = 0; r < rows; r += (row_period > 1 ? row_period : 1)) {
     finish(r, RowSum(in + r * depth, depth));
   }
   return true;
 }
 
 // ---------------------------------------------------------------------------
+// Softmax tables per (input_multiplier, input_left_shift, diff_min):
+// exp_raw[d] / acc[d] for input_diff = -d (d = max_in_row - x, 0..255).
+// Entries with input_diff < diff_min are 0: they add nothing to the sum and
+// give unsat_output = 0, i.e. an output of -128, exactly like the reference's
+// "else" branch.
+struct SmTables {
+  int32_t mult, shift, diff_min;
+  int32_t acc[256], exp_raw[256];  // contiguous, in the NPU's table order
+};
+static SmTables* SmTablesFor(int32_t mult, int32_t shift, int32_t diff_min) {
+  static const int kScaledDiffIntegerBits = 5;
+  static const int kAccumulationIntegerBits = 12;
+  using FixedPointScaledDiff = gemmlowp::FixedPoint<int32_t, kScaledDiffIntegerBits>;
+  using FixedPoint0 = gemmlowp::FixedPoint<int32_t, 0>;
+  constexpr int kSmCache = 16;
+  static SmTables s_sm[kSmCache];
+  static int s_sm_n[2];  // [0] = entries in use (array: kept out of .sbss)
+  static SmTables s_sm_scratch;
+  for (int i = 0; i < s_sm_n[0]; ++i)
+    if (s_sm[i].mult == mult && s_sm[i].shift == shift && s_sm[i].diff_min == diff_min)
+      return &s_sm[i];
+  SmTables* tb = s_sm_n[0] < kSmCache ? &s_sm[s_sm_n[0]++] : &s_sm_scratch;
+  tb->mult = mult;
+  tb->shift = shift;
+  tb->diff_min = diff_min;
+  for (int d = 0; d < 256; ++d) {
+    const int32_t input_diff = -d;
+    if (input_diff >= diff_min) {
+      const int32_t rescaled =
+          tflite::MultiplyByQuantizedMultiplierGreaterThanOne(input_diff, mult, shift);
+      const FixedPoint0 e =
+          gemmlowp::exp_on_negative_values(FixedPointScaledDiff::FromRaw(rescaled));
+      tb->exp_raw[d] = e.raw();
+      tb->acc[d] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
+    } else {
+      tb->exp_raw[d] = 0;
+      tb->acc[d] = 0;
+    }
+  }
+  return tb;
+}
+
 static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
                  const RuntimeShape& in_shape, const int8_t* in,
                  const RuntimeShape& out_shape, int8_t* out) {
@@ -951,27 +1465,14 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
   const int depth =
       tflite::MatchingDim(in_shape, trailing_dim, out_shape, trailing_dim);
 
-  // exp_raw[d] / acc[d] for input_diff = -d (d = max_in_row - x, 0..255).
-  // Entries with input_diff < diff_min are 0: they add nothing to the sum and
-  // give unsat_output = 0, i.e. an output of -128, exactly like the
-  // reference's "else" branch.
   uint64_t sm_t0 = SM_T();
-  int32_t exp_raw[256];
-  int32_t acc[256];
-  for (int d = 0; d < 256; ++d) {
-    const int32_t input_diff = -d;
-    if (input_diff >= params.diff_min) {
-      const int32_t rescaled = tflite::MultiplyByQuantizedMultiplierGreaterThanOne(
-          input_diff, params.input_multiplier, params.input_left_shift);
-      const FixedPoint0 e = gemmlowp::exp_on_negative_values(
-          FixedPointScaledDiff::FromRaw(rescaled));
-      exp_raw[d] = e.raw();
-      acc[d] = gemmlowp::Rescale<kAccumulationIntegerBits>(e).raw();
-    } else {
-      exp_raw[d] = 0;
-      acc[d] = 0;
-    }
-  }
+  // The tables depend only on (input_multiplier, input_left_shift, diff_min),
+  // i.e. on the node: built once per parameter set and kept (SmTablesFor;
+  // the kernel's Prepare already built them, see PrewarmSoftmaxTables).
+  SmTables* const tb =
+      SmTablesFor(params.input_multiplier, params.input_left_shift, params.diff_min);
+  int32_t* const exp_raw = tb->exp_raw;
+  int32_t* const acc = tb->acc;
 
   uint64_t sm_t1 = SM_T(), sm_rows = 0, sm_out = 0;
   // [CLS] skipping: only index 0 of the second-to-last axis is consumed.
@@ -982,20 +1483,50 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
   // NPU softmax row engine: max / sum and the output stage in hardware, the
   // reciprocal (GetReciprocal) on the CPU, per row.
   if (depth >= 1 && depth <= NPU_SM_MAX_D && outer_size > 0) {
-    npu_sm_begin(acc, exp_raw, in, outer_size * depth, out, outer_size * depth);
-    for (int i = 0; i < outer_size; ++i) {
-      if (row_period > 1 && i % row_period != 0) continue;
+    // Row-0-only: maintain just the rows that are used (per row, below).
+    const int cache_bytes = row_period > 1 ? 0 : outer_size * depth;
+    npu_sm_begin(acc, exp_raw, in, cache_bytes, out, cache_bytes);
+    int32_t memo_sum = 0, memo_sc = 0;
+    int memo_bits = 0;
+    bool memo_ok = false;
+    // every row_period-th row (no division: this CPU's divider is slow)
+    const int row_step = row_period > 1 ? row_period : 1;
+    for (int i = 0; i < outer_size; i += row_step) {
       const int8_t* x = in + i * depth;
       int8_t* y = out + i * depth;
+      if (row_period > 1) npu_sm_row_cache(x, y, depth);
+      const uint64_t pr0 = SM_T();
       const int32_t sum_raw = static_cast<int32_t>(npu_sm_stats(x, depth));
+      const uint64_t pr1 = SM_T();
       int num_bits_over_unit;
-      const int32_t sc = tflite::GetReciprocal(sum_raw, kAccumulationIntegerBits,
-                                               &num_bits_over_unit);
+      // sum_raw >= exp(0) > 0: the inlined exact copy (fast_recip.h). It
+      // depends on sum_raw alone, and neighbouring rows often have the same
+      // sum (identical rows), so the last result is kept.
+      int32_t sc;
+      if (memo_ok && sum_raw == memo_sum) {
+        sc = memo_sc;
+        num_bits_over_unit = memo_bits;
+      } else {
+        sc = sum_raw > 0 ? fast_recip::GetReciprocal(sum_raw, kAccumulationIntegerBits,
+                                                     &num_bits_over_unit)
+                         : tflite::GetReciprocal(sum_raw, kAccumulationIntegerBits,
+                                                 &num_bits_over_unit);
+        memo_sum = sum_raw;
+        memo_sc = sc;
+        memo_bits = num_bits_over_unit;
+        memo_ok = true;
+      }
       const int out_shift = num_bits_over_unit + 31 - 8;
+      const uint64_t pr2 = SM_T();
       if (sc >= 0 && out_shift >= 0 && out_shift <= 31) {
         npu_sm_out(y, sc, out_shift);
+#if NPU_OP_PROFILE
+        g_sm_mean_prof[0] += pr1 - pr0; g_sm_mean_prof[1] += pr2 - pr1;
+        g_sm_mean_prof[2] += SM_T() - pr2; g_sm_mean_prof[3]++;
+#endif
         continue;
       }
+      (void)pr0; (void)pr1; (void)pr2;
       // Not the hardware's (non-negative) case: this row on the CPU.
       int32_t max_in_row = std::numeric_limits<int8_t>::min();
       for (int c = 0; c < depth; ++c) max_in_row = std::max<int32_t>(max_in_row, x[c]);
@@ -1019,8 +1550,7 @@ static bool SoftmaxInt8Impl(const tflite::SoftmaxParams& params,
   uint32_t stamp_id = 0;
   for (int d = 0; d < 256; ++d) stamp[d] = 0;
 
-  for (int i = 0; i < outer_size; ++i) {
-    if (row_period > 1 && i % row_period != 0) continue;
+  for (int i = 0; i < outer_size; i += (row_period > 1 ? row_period : 1)) {
     const int8_t* x = in + i * depth;
     int8_t* y = out + i * depth;
     int32_t max_in_row = std::numeric_limits<int8_t>::min();
@@ -1457,6 +1987,11 @@ bool TransposeInt8(const tflite::TransposeParams& p, const RuntimeShape& in_shap
 }
 
 
+// Identity matrix for TransposeLast2Int8 on the NPU (A operand, lda kEyeMax).
+// In .bss (zeroed by crt0); built on first use, s_eye[0] == 1 marks it built.
+constexpr int kEyeMax = 128;
+alignas(32) static int8_t s_eye[kEyeMax * kEyeMax];
+
 bool TransposeLast2Int8(const RuntimeShape& in_shape, const int8_t* in,
                         int8_t* out) {
   const int nd = in_shape.DimensionsCount();
@@ -1465,7 +2000,25 @@ bool TransposeLast2Int8(const RuntimeShape& in_shape, const int8_t* in,
   const int C = in_shape.Dims(nd - 1);
   int batches = 1;
   for (int i = 0; i < nd - 2; ++i) batches *= in_shape.Dims(i);
-  for (int b = 0; b < batches; ++b) {
+  // On the NPU: C[m][n] = sum_k I[m][k] * B[n][k] = B[n][m] with B = src
+  // (R rows of C bytes) is the transpose. Offsets 0, no bias, and the requant
+  // multiplier 2^30 with shift 1 returns acc unchanged, so the result is the
+  // same bytes as the loop below. (PV's V: 8 x [125 x 64] per call.)
+  bool npu_ok = false;
+#if !defined(NPU_CP_DISABLE)
+  if (C <= kEyeMax && R <= 4095 && R * C >= 1024) {
+    if (s_eye[0] != 1) {
+      for (int i = 0; i < kEyeMax * kEyeMax; ++i) s_eye[i] = 0;
+      for (int i = 0; i < kEyeMax; ++i) s_eye[i * kEyeMax + i] = 1;
+    }
+    npu_ok = true;
+    for (int b = 0; b < batches && npu_ok; ++b)
+      npu_ok = npu_gemm_int8(s_eye, kEyeMax, 0, in + b * R * C, C, 0,
+                             /*b_is_const=*/false, nullptr, out + b * R * C, R,
+                             C, R, C, 1 << 30, 1, 0, -128, 127);
+  }
+#endif
+  for (int b = 0; b < batches && !npu_ok; ++b) {
     const int8_t* src = in + b * R * C;
     int8_t* dst = out + b * R * C;
     for (int r = 0; r < R; ++r) {
@@ -1492,6 +2045,131 @@ bool TransposeLast2Int8(const RuntimeShape& in_shape, const int8_t* in,
     }
   }
 #endif
+  return true;
+}
+
+bool GatherRowsInt8(int8_t* out, const int8_t* in, const int32_t* idx, int count,
+                    int inner, int axis_size) {
+  if (count <= 0 || inner < 64 || (inner & 3) || axis_size <= 0) return false;
+  if (((uintptr_t)in & 3u) || ((uintptr_t)out & 3u)) return false;
+  const uint64_t out_bytes = (uint64_t)count * (uint64_t)inner;
+  if (out_bytes < kNpuCleanWalkMin || out_bytes > NPU_CP_MAX_LEN) return false;
+  for (int c = 0; c < count; ++c)
+    if (idx[c] < 0 || idx[c] >= axis_size) return false;
+  // the table and the output must not overlap
+  const uint64_t i0 = (uintptr_t)in, i1 = i0 + (uint64_t)axis_size * (uint64_t)inner;
+  const uint64_t o0 = (uintptr_t)out, o1 = o0 + out_bytes;
+  if (!(i1 <= o0 || o1 <= i0)) return false;
+  // One walk covers every row when the build has walk-invalidate; otherwise
+  // each row gets its own clean (source) / flush (destination).
+  const bool walked = npu_cache_walk_batch((uint32_t)out_bytes);
+  for (int c = 0; c < count; ++c) {
+    const int8_t* src = in + (size_t)idx[c] * (size_t)inner;
+    int8_t* dst = out + (size_t)c * (size_t)inner;
+    if (!walked) npu_cp_cache(src, (uint32_t)inner, dst, (uint32_t)inner);
+    npu_cp_run(dst, src, (uint32_t)inner, 1, (uint32_t)inner, (uint32_t)inner);
+  }
+  return true;
+}
+
+void PrewarmAddLikeTables(int32_t in1_off, int32_t in1_mult, int in1_shift, int32_t in2_off,
+                          int32_t in2_mult, int in2_shift, int left_shift) {
+  // same key as AddLike's NPU path
+  const int32_t key[kEwTabKey] = {1, in1_off, in1_mult, in1_shift, in2_off, in2_mult, in2_shift,
+                                  left_shift};
+  bool fresh = false;
+  int32_t* tab = EwTabSlot(key, &fresh);
+  if (tab != nullptr && fresh)
+    FillAddLikeTables(tab, in1_off, in1_mult, in1_shift, in2_off, in2_mult, in2_shift,
+                      left_shift);
+}
+
+void PrewarmSoftmaxTables(int32_t input_multiplier, int32_t input_left_shift,
+                          int32_t diff_min) {
+  SmTablesFor(input_multiplier, input_left_shift, diff_min);
+}
+
+template <AddKind K>
+static void PrewarmScalarAddLikeK(const ArithmeticParams& p, int side, int8_t value) {
+  const int32_t* const S1 =
+      SideTable(p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift) + 128;
+  const int32_t* const S2 =
+      SideTable(p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift) + 128;
+  auto direct = [&p, S1, S2](int8_t a, int8_t b) -> int8_t {  // as in AddLike
+    return FinishAddLike<K>(S1[a], S2[b], p);
+  };
+  int32_t fkey[kScFKey];
+  AddLikeScalarKey<K>(p, fkey);
+  ScalarLut(fkey, side, value, direct, true);
+}
+
+void PrewarmScalarAddLike(int kind, const ArithmeticParams& p, int side, int8_t value) {
+  if (kind == 0) PrewarmScalarAddLikeK<AddKind::kAdd>(p, side, value);
+  if (kind == 1) PrewarmScalarAddLikeK<AddKind::kSub>(p, side, value);
+  if (kind == 2) PrewarmScalarAddLikeK<AddKind::kSqDiff>(p, side, value);
+}
+
+void PrewarmScalarMul(const ArithmeticParams& p, int side, int8_t value) {
+  auto f = [&p](int8_t a, int8_t b) -> int8_t { return MulOne(p, a, b); };  // as in MulInt8Impl
+  int32_t fkey[kScFKey];
+  MulScalarKey(p, fkey);
+  ScalarLut(fkey, side, value, f, true);
+}
+
+void PrewarmMeanInt8(int depth, int32_t in_zp, float in_scale, int32_t out_zp,
+                     float out_scale) {
+  const float scale = in_scale / out_scale;  // as in MeanInt8Impl
+  const float bias = -in_zp * scale;
+  MeanThrFor(depth, scale, bias, out_zp, true);
+}
+
+bool TransposeInt8Slice0(const tflite::TransposeParams& params, const RuntimeShape& in_shape,
+                         const int8_t* in, const RuntimeShape& out_shape, int8_t* out,
+                         int axis) {
+  const int r = out_shape.DimensionsCount();
+  if (r < 1 || r > 6 || in_shape.DimensionsCount() != r || params.perm_count != r ||
+      axis < 0 || axis >= r) {
+    return false;
+  }
+  int is[6], os[6], od[6];
+  is[r - 1] = 1;
+  os[r - 1] = 1;
+  for (int k = r - 2; k >= 0; --k) {
+    is[k] = is[k + 1] * in_shape.Dims(k + 1);
+    os[k] = os[k + 1] * out_shape.Dims(k + 1);
+  }
+  int pst[6];  // input stride of each output axis
+  for (int k = 0; k < r; ++k) {
+    od[k] = out_shape.Dims(k);
+    const int pk = params.perm[k];
+    if (pk < 0 || pk >= r || in_shape.Dims(pk) != od[k]) return false;
+    pst[k] = is[pk];
+  }
+  od[axis] = od[axis] > 0 ? 1 : 0;  // index 0 only
+  // innermost axis: a run when it is contiguous in the input
+  const int inner = od[r - 1];
+  const bool run = pst[r - 1] == 1;
+  int idx[6] = {0, 0, 0, 0, 0, 0};
+  for (int k = 0; k < r; ++k)
+    if (od[k] == 0) return true;
+  while (true) {
+    int io = 0, oo = 0;
+    for (int k = 0; k < r - 1; ++k) {
+      io += idx[k] * pst[k];
+      oo += idx[k] * os[k];
+    }
+    if (run) {
+      memcpy(out + oo, in + io, inner);
+    } else {
+      for (int i = 0; i < inner; ++i) out[oo + i] = in[io + i * pst[r - 1]];
+    }
+    int k = r - 2;
+    for (; k >= 0; --k) {
+      if (++idx[k] < od[k]) break;
+      idx[k] = 0;
+    }
+    if (k < 0) break;
+  }
   return true;
 }
 

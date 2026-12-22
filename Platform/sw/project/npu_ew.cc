@@ -4,6 +4,16 @@
 #include <stdint.h>
 
 #include "cfu.h"
+#include "npu_cache.h"
+#if NPU_OP_PROFILE
+#include "perf.h"
+// Profile builds only: [0] cache maintenance, [1] config + RUN, [2] elements
+// of ops >= 32 K elements, [3] RUN cycles of those ops.
+uint64_t g_npu_ew_prof[5];
+#define EW_T() perf_get_mcycle64()
+#else
+#define EW_T() 0ull
+#endif
 
 NpuEwStats g_npu_ew_stats = {0, 0, 0};
 
@@ -33,6 +43,10 @@ inline void cbo_flush_line(uintptr_t a) {
 template <bool kFlush>
 void cache_range(const void* p, int bytes) {
   if (bytes <= 0) return;
+  if (npu_cache_use_walk(kFlush, (uint32_t)bytes)) {
+    npu_dcache_clean_all();
+    return;
+  }
   uintptr_t s = (uintptr_t)p & ~(kLine - 1);
   const uintptr_t e = (uintptr_t)p + (uintptr_t)bytes;
   for (; s < e; s += kLine) {
@@ -85,18 +99,35 @@ bool npu_ew_int8(int op, const NpuEwOperand& a, const NpuEwOperand& b, int cols,
     g_npu_ew_stats.rejects++;
     return false;
   }
-  for (int i = 0; i < 512; ++i) s_tables[i] = tables[i];
+  // The NPU reads the tables straight from the caller's buffer (any 4-byte
+  // aligned address; the reader splits bursts at 4 KiB). Copying them into a
+  // static buffer cost ~10 K cycles per op on the board: the copy's stores
+  // all miss, since the walk of the previous NPU op left the D-cache empty.
+  const uint64_t ew_tp = EW_T();
+  const int32_t* tbl = tables;
+  if (!aligned4(tables)) {
+    for (int i = 0; i < 512; ++i) s_tables[i] = tables[i];
+    tbl = s_tables;
+  }
 
-  cache_range<false>(s_tables, sizeof(s_tables));
-  cache_range<false>(a.p, a.len);
-  cache_range<false>(b.p, b.len);
-  cache_range<true>(out, n);
+  const uint64_t ew_t0 = EW_T();
+#if NPU_OP_PROFILE
+  g_npu_ew_prof[4] += ew_t0 - ew_tp;
+#endif
+  if (!npu_cache_walk_batch(npu_max_u32(npu_max_u32((uint32_t)a.len, (uint32_t)b.len),
+                                        (uint32_t)n))) {
+    cache_range<false>(tbl, (int)sizeof(s_tables));
+    cache_range<false>(a.p, a.len);
+    cache_range<false>(b.p, b.len);
+    cache_range<true>(out, n);
+  }
 
+  const uint64_t ew_t1 = EW_T();
   const uint32_t ctrl = (uint32_t)cols | ((uint32_t)op << 16) |
                         ((uint32_t)a.mode << 18) | ((uint32_t)b.mode << 20);
   cfu_raw_op(NPU_FUNCT3_EW, 0, (uintptr_t)a.p, (uintptr_t)b.p);
   cfu_raw_op(NPU_FUNCT3_EW, 1, (uintptr_t)out, (uintptr_t)n);
-  cfu_raw_op(NPU_FUNCT3_EW, 2, (uintptr_t)ctrl, (uintptr_t)s_tables);
+  cfu_raw_op(NPU_FUNCT3_EW, 2, (uintptr_t)ctrl, (uintptr_t)tbl);
   cfu_raw_op(NPU_FUNCT3_EW, 3, (uintptr_t)(uint32_t)mult, (uintptr_t)(int32_t)shift);
   cfu_raw_op(NPU_FUNCT3_EW, 4, 0,
              (uintptr_t)(((uint32_t)out_off & 0xFFFFu) |
@@ -105,6 +136,14 @@ bool npu_ew_int8(int op, const NpuEwOperand& a, const NpuEwOperand& b, int cols,
   cfu_raw_op(NPU_FUNCT3_EW, 5, (uintptr_t)(a.mode == kNpuEwFull ? 0 : a.len),
              (uintptr_t)(b.mode == kNpuEwFull ? 0 : b.len));
   cfu_raw_op(NPU_FUNCT3_EW, 7, 0, cache_sync_token());
+#if NPU_OP_PROFILE
+  {
+    const uint64_t ew_t2 = EW_T();
+    g_npu_ew_prof[0] += ew_t1 - ew_t0;
+    g_npu_ew_prof[1] += ew_t2 - ew_t1;
+    if (n >= 32768) { g_npu_ew_prof[2] += (uint64_t)n; g_npu_ew_prof[3] += ew_t2 - ew_t1; }
+  }
+#endif
 
   g_npu_ew_stats.calls++;
   g_npu_ew_stats.elems += (uint64_t)n;

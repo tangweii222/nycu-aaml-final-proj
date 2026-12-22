@@ -34,6 +34,23 @@ int16_t g_producer[kMaxTensors];   // op index, -1 for constants / inputs
 int16_t g_consumers[kMaxTensors];  // number of op inputs reading it
 int16_t g_consumer[kMaxTensors];   // one of them (the only one if count 1)
 int16_t g_skipped_consumers[kMaxTensors];
+// RESHAPE outputs whose only reader is the next op: that op's output tensor,
+// else -1 (see AliasNext).
+int16_t g_alias_next[kMaxTensors];
+// Head-merge TRANSPOSE / RESHAPE outputs in front of a row-0 output
+// projection: only index 0 of this axis is read (Slice0Axis), else -1.
+int8_t g_slice0_axis[kMaxTensors];
+// RESHAPE outputs whose input is written by the op just before it and read
+// only by the RESHAPE: that producer's op index, else -1 (ForwardAliasProducer).
+int16_t g_fwd_producer[kMaxTensors];
+int16_t g_last_use[kMaxTensors];  // last op reading t (num_ops: graph output)
+int g_num_tensors = 0;
+// Per forward-alias RESHAPE output: the tensors (other than its input) live
+// at the producer, g_live_pool[g_live_off[o] .. + g_live_cnt[o]).
+constexpr int kLivePool = 4096;
+int16_t g_live_pool[kLivePool];
+int16_t g_live_off[kMaxTensors];
+int16_t g_live_cnt[kMaxTensors];
 uint8_t g_graph_out[kMaxTensors];
 
 // Typed views of g_state.
@@ -289,6 +306,14 @@ int Out(int op_index) {
 }
 bool Valid(int t) { return t >= 0 && t < kMaxTensors; }
 
+bool IsGraphInput(int t) {
+  const auto* ins = g_sg->inputs();
+  if (ins == nullptr) return false;
+  for (unsigned j = 0; j < ins->size(); ++j)
+    if (ins->Get(j) == t) return true;
+  return false;
+}
+
 // The only consumer of t, or -1 (none, several, or a graph output).
 int SoleConsumer(int t) {
   if (!Valid(t) || g_graph_out[t] || g_consumers[t] != 1) return -1;
@@ -458,11 +483,16 @@ bool TryAttention(int m) {
   cur = pvo;
   int axis = qaxis;
   op = SoleConsumer(cur);
+  int merge_out[8], merge_axis[8], nmerge = 0;
   while (op >= 0 && (Code(op) == tflite::BuiltinOperator_TRANSPOSE ||
                      Code(op) == tflite::BuiltinOperator_RESHAPE)) {
     axis = MapAxis(op, axis);
     if (axis < 0 || !Valid(Out(op))) return false;
     cur = Out(op);
+    if (nmerge < 8) {
+      merge_out[nmerge] = cur;
+      merge_axis[nmerge++] = axis;
+    }
     op = SoleConsumer(cur);
   }
   if (op < 0 || Code(op) != tflite::BuiltinOperator_FULLY_CONNECTED) return false;
@@ -479,6 +509,9 @@ bool TryAttention(int m) {
 
   // Matched: mark.
   for (int k = 0; k < nrow0; ++k) g_attn_row0_out[Out(row0_ops[k])] = 1;
+  // The projection reads row 0 of its input only, so the head merge needs
+  // to produce only index 0 of the query axis (its image in each tensor).
+  for (int k = 0; k < nmerge; ++k) g_slice0_axis[merge_out[k]] = static_cast<int8_t>(merge_axis[k]);
   // The [CLS] pass may already limit the projection (last layer): then its
   // other rows are never read and need no copy.
   if (g_limited_out[fo]) {
@@ -513,6 +546,7 @@ void PlanAttention(int nops, int nt) {
     g_attn_row0_out[t] = 0;
     g_bcast_out[t] = 0;
     g_graph_out[t] = 0;
+    g_slice0_axis[t] = -1;
   }
   if (g_sg->outputs()) {
     for (unsigned j = 0; j < g_sg->outputs()->size(); ++j) {
@@ -598,6 +632,53 @@ void Plan(const void* model) {
   g_state.attn_layers = 0;
   g_state.skipped_count = 0;
   PlanAttention(nops, nt);
+  // RESHAPE whose output is read only by the next op (g_consumers counts
+  // every op input; PlanAttention filled it).
+  for (int t = 0; t < nt; ++t) {
+    g_alias_next[t] = -1;
+    g_fwd_producer[t] = -1;
+    g_last_use[t] = g_graph_out[t] ? static_cast<int16_t>(nops) : g_producer[t];
+  }
+  for (int i = 0; i < nops; ++i) {
+    for (int j = 0; j < NumIn(i); ++j) {
+      const int t = In(i, j);
+      if (Valid(t) && g_last_use[t] < i) g_last_use[t] = static_cast<int16_t>(i);
+    }
+  }
+  g_num_tensors = nt;
+  for (int i = 0; i + 1 < nops; ++i) {
+    if (Code(i) != tflite::BuiltinOperator_RESHAPE) continue;
+    const int o = Out(i);
+    const int next_out = Out(i + 1);
+    if (Valid(o) && Valid(next_out) && SoleConsumer(o) == i + 1)
+      g_alias_next[o] = static_cast<int16_t>(next_out);
+  }
+  int live_used = 0;
+  for (int i = 1; i < nops; ++i) {
+    if (Code(i) != tflite::BuiltinOperator_RESHAPE) continue;
+    const int o = Out(i);
+    const int x = In(i, 0);
+    const int p = i - 1;
+    const auto pc = Code(p);
+    // FULLY_CONNECTED (int8 filters: no scratch buffer) and TRANSPOSE write
+    // only their output tensor.
+    if (Valid(o) && Valid(x) && Out(p) == x && SoleConsumer(x) == i &&
+        (pc == tflite::BuiltinOperator_FULLY_CONNECTED ||
+         pc == tflite::BuiltinOperator_TRANSPOSE)) {
+      const int off = live_used;
+      for (int t = 0; t < nt; ++t) {
+        if (t == x || !(g_producer[t] <= p && g_last_use[t] >= p)) continue;
+        // constants (no producer, not a graph input) are not in the arena
+        if (g_producer[t] < 0 && !IsGraphInput(t)) continue;
+        if (live_used >= kLivePool) { live_used = -1; break; }
+        g_live_pool[live_used++] = static_cast<int16_t>(t);
+      }
+      if (live_used < 0) break;  // pool full: no more forward aliasing
+      g_fwd_producer[o] = static_cast<int16_t>(p);
+      g_live_off[o] = static_cast<int16_t>(off);
+      g_live_cnt[o] = static_cast<int16_t>(live_used - off);
+    }
+  }
   g_state.num_ops = nops;
 }
 
@@ -609,9 +690,29 @@ void EnterNode(int output_tensor) {
                         (attn && g_attn_row0_out[output_tensor] != 0));
   g_state.skip = attn && g_skip_out[output_tensor] != 0;
   g_state.bcast = attn && g_bcast_out[output_tensor] != 0;
+  g_state.slice0_axis = attn ? g_slice0_axis[output_tensor] : -1;
+  // A broadcast node's input rows are all identical, so it computes row 0
+  // only and the kernel copies it to the other rows.
+  if (g_state.bcast) g_state.row0 = true;
 }
 
 int NumOps() { return g_state.num_ops; }
+
+int ForwardAliasProducer(int reshape_output) {
+  if (g_state.disabled || g_state.num_ops <= 0 || !Valid(reshape_output)) return -1;
+  return g_fwd_producer[reshape_output];
+}
+
+int ForwardAliasLive(int reshape_output, const int16_t** tensors) {
+  if (ForwardAliasProducer(reshape_output) < 0) return -1;
+  *tensors = g_live_pool + g_live_off[reshape_output];
+  return g_live_cnt[reshape_output];
+}
+
+int AliasNext(int reshape_output) {
+  if (g_state.disabled || g_state.num_ops <= 0 || !Valid(reshape_output)) return -1;
+  return g_alias_next[reshape_output];
+}
 
 int LimitedOps() { return g_state.limited_count; }
 

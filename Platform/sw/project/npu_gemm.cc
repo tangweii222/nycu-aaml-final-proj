@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "cfu.h"
+#include "npu_cache.h"
 #if NPU_OP_PROFILE
 #include "perf.h"
 #define PROF_T() perf_get_mcycle64()
@@ -65,6 +66,10 @@ template <bool kFlush>
 void cache_rows(const void* base, int rows, int row_bytes, int stride) {
   if (rows <= 0 || row_bytes <= 0) return;
   uintptr_t b = (uintptr_t)base;
+  if (npu_cache_use_walk(kFlush, (uint32_t)rows * (uint32_t)row_bytes)) {
+    npu_dcache_clean_all();  // one walk (npu_cache.h)
+    return;
+  }
   if (stride == row_bytes) {  // contiguous: one walk
     row_bytes *= rows;
     rows = 1;
@@ -83,7 +88,7 @@ void cache_rows(const void* base, int rows, int row_bytes, int stride) {
 
 // ---------------------------------------------------------------------------
 // Scratch buffer for B when N is not a multiple of TN and reading TN-1 rows
-// past B would be more than 4 KiB. Static: no dynamic allocation.
+// past B would be more than 16 KiB. Static: no dynamic allocation.
 // ---------------------------------------------------------------------------
 constexpr int kScratchBytes = 64 * 1024;
 alignas(32) int8_t s_b[kScratchBytes];
@@ -202,9 +207,13 @@ bool npu_gemm_int8(const int8_t* A, int lda, int32_t a_off,
   // last word of a row with -a_off / -b_off) and writes only the first N
   // columns of each C row with byte strobes, so operands are used in place.
   // The one copy left: N not a multiple of TN makes the engine read up to TN-1
-  // rows past B (their outputs are masked); if that is more than 4 KiB the
+  // rows past B (their outputs are masked); if that is more than 16 KiB the
   // rows go through a scratch copy instead.
-  const bool b_overread_ok = (Np - N) * ldb <= 4096;
+  // Up to 16 KiB is safe: every operand is in .rodata / .bss / the tensor
+  // arena, which the linker script (runtime/linker.ld) follows with the 64 MB
+  // heap and 64 MB stack, all DDR; reads there have no side effects.
+  // (TN = 12: FFN2's B, N = 512 -> 516 rows of 2048 B, reads 8 KiB past it.)
+  const bool b_overread_ok = (Np - N) * ldb <= 16384;
   bool copy_b = (N != Np && !b_overread_ok);
   // K padding must contribute zero: -a_off or -b_off must be an int8.
   if ((K & 3) && !(-a_off >= -128 && -a_off <= 127) && !(-b_off >= -128 && -b_off <= 127)) {
@@ -228,9 +237,16 @@ bool npu_gemm_int8(const int8_t* A, int lda, int32_t a_off,
 
   uint64_t t1 = PROF_T();
   // Cache maintenance.
-  cache_rows<false>(A, M, K, lda);
-  if (!b_is_const) cache_rows<false>(b, Np, K, b_ld);
-  cache_rows<true>(C, M, N, ldc);
+  {
+    const uint32_t a_bytes = (uint32_t)M * (uint32_t)K;
+    const uint32_t b_bytes = b_is_const ? 0u : (uint32_t)Np * (uint32_t)K;
+    const uint32_t c_bytes = (uint32_t)M * (uint32_t)N;
+    if (!npu_cache_walk_batch(npu_max_u32(npu_max_u32(a_bytes, b_bytes), c_bytes))) {
+      cache_rows<false>(A, M, K, lda);
+      if (!b_is_const) cache_rows<false>(b, Np, K, b_ld);
+      cache_rows<true>(C, M, N, ldc);
+    }
+  }
 
   uint64_t t2 = PROF_T();
   npu(NPU_REG_A, (uintptr_t)A, (uintptr_t)lda);

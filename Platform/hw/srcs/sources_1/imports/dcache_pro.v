@@ -131,7 +131,7 @@ module dcache_pro(
 	parameter RMEND = 4;//100
 	parameter EXC = 5;  //101
 	parameter RECOMP = 6;//110  // Recompare when miss
-	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx
+	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx; a set with none is invalidated
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
@@ -307,6 +307,12 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			CL_SCAN: if(!(walk_dty0 | walk_dty1))begin
+						// set has no dirty way (left): drop both ways, so fence.i is a
+						// whole-cache write-back + invalidate (vld_i = dty_i = 0)
+						wr_vld = 2'b11;
+						wr_dty = 2'b11;
+					end
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
 			RECOMP: begin

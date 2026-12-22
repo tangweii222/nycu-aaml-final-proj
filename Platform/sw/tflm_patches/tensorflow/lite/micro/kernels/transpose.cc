@@ -103,6 +103,16 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                                tflite::micro::GetTensorData<float>(output));
       break;
     case kTfLiteInt8:
+      // AAML: head merge in front of a row-0 output projection: only index 0
+      // of one output axis is read (cls_skip::Slice0Axis).
+      if (cls_skip::Slice0Axis() >= 0 &&
+          fast_ops::TransposeInt8Slice0(params, tflite::micro::GetTensorShape(input),
+                                        tflite::micro::GetTensorData<int8_t>(input),
+                                        tflite::micro::GetTensorShape(output),
+                                        tflite::micro::GetTensorData<int8_t>(output),
+                                        cls_skip::Slice0Axis())) {
+        break;
+      }
       // AAML: contiguous-run copy when the innermost axis is kept in place.
       if (!fast_ops::TransposeInt8(params, tflite::micro::GetTensorShape(input),
                                    tflite::micro::GetTensorData<int8_t>(input),

@@ -75,6 +75,43 @@ bool TransposeInt8(const tflite::TransposeParams& p,
 bool TransposeLast2Int8(const tflite::RuntimeShape& in_shape, const int8_t* in,
                         int8_t* out);
 
+// Builds the NPU element-wise tables (ScaledInput of both inputs) of an
+// ADD / SUB / SQUARED_DIFFERENCE node with these parameters, as AddLike would
+// on its first call. Called from the kernels' Prepare (not timed).
+void PrewarmAddLikeTables(int32_t in1_off, int32_t in1_mult, int in1_shift, int32_t in2_off,
+                          int32_t in2_mult, int in2_shift, int left_shift);
+
+// Builds the softmax tables of a SOFTMAX node with these parameters, as
+// SoftmaxInt8 would on its first call. Called from Prepare (not timed).
+void PrewarmSoftmaxTables(int32_t input_multiplier, int32_t input_left_shift,
+                          int32_t diff_min);
+
+// Builds the output LUT of an ADD (kind 0) / SUB (1) / SQUARED_DIFFERENCE (2)
+// or MUL whose operand `side` (1 or 2) is the single value `value` (a constant
+// tensor), as the Eval path would. Called from Prepare (not timed).
+void PrewarmScalarAddLike(int kind, const tflite::ArithmeticParams& p, int side,
+                          int8_t value);
+void PrewarmScalarMul(const tflite::ArithmeticParams& p, int side, int8_t value);
+
+// Builds the finish table of a quantized int8 MEAN over an innermost axis of
+// `depth` (MeanInt8 with these parameters). Called from Prepare (not timed).
+void PrewarmMeanInt8(int depth, int32_t in_zp, float in_scale, int32_t out_zp,
+                     float out_scale);
+
+// TRANSPOSE writing only the output elements whose index along `axis` is 0
+// (the only ones read downstream, cls_skip::Slice0Axis). The rest of the
+// output is left as it was.
+bool TransposeInt8Slice0(const tflite::TransposeParams& params,
+                         const tflite::RuntimeShape& in_shape, const int8_t* in,
+                         const tflite::RuntimeShape& out_shape, int8_t* out, int axis);
+
+// GATHER of whole rows (embedding lookup): out row c = in row idx[c], rows
+// of `inner` int8 bytes, in = [axis_size rows]. One NPU copy per row. False
+// (nothing done): the shape or alignment does not suit the NPU, or it is too
+// small to be worth it; the caller then runs the reference loop.
+bool GatherRowsInt8(int8_t* out, const int8_t* in, const int32_t* idx, int count,
+                    int inner, int axis_size);
+
 #if FAST_OPS_SELFTEST
 // Number of fast-op calls verified against the reference (host_sim only).
 uint32_t SelfTestCount();

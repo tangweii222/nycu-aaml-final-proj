@@ -37,7 +37,7 @@
 
 module NPU #(
     parameter TM    = 4,      // A rows in parallel
-    parameter TN    = 8,      // B rows (output columns) in parallel
+    parameter TN    = 13,     // B rows (output columns) in parallel
     parameter MAXM  = 128,
     parameter MAXKW = 512     // max K / 4
 ) (
@@ -111,6 +111,14 @@ module NPU #(
     localparam TMI_W   = (TM > 1) ? $clog2(TM) : 1;
     localparam TNI_W   = (TN > 1) ? $clog2(TN) : 1;
     localparam TNW     = TN / 4;              // output words per row
+    // The software driver is built for TN = 13 (npu_gemm.h NPU_TN): a block
+    // design that passes another TN must fail elaboration, not build a
+    // bitstream the driver silently mis-drives.
+    generate if (TN != 13) begin : g_tn_must_match_npu_gemm_h
+        NPU_TN_does_not_match_software_NPU_TN u_tn_check ();
+    end endgenerate
+    // N/TN for N a multiple of TN (< 8192 tiles): (N * ceil(2^16/TN)) >> 16
+    localparam [16:0] NT_RECIP = (65536 + TN - 1) / TN;
 
     localparam [2:0] FUNCT3_GEMM = 3'd3;
     localparam [2:0] FUNCT3_EW   = 3'd4;
@@ -162,7 +170,8 @@ module NPU #(
     wire [1:0]     k_tail   = cfg_k[1:0];                   // bytes in the last word (0 = 4)
     wire [7:0]     pad_a    = 8'd0 - cfg_aoff[7:0];          // a + a_off == 0
     wire [7:0]     pad_b    = 8'd0 - cfg_boff[7:0];
-    wire [12:0]    nt_total = cfg_n[15:3];                 // N/TN (TN = 8)
+    reg  [12:0]    nt_total;                               // N/TN (registered)
+    always @(posedge clk) nt_total <= ({16'd0, cfg_n} * {15'd0, NT_RECIP}) >> 16;
     wire [7:0]     mt_total = (cfg_m + TM - 1) / TM;       // ceil(M/TM)
 
     // ------------------------------------------------------------------
@@ -420,8 +429,9 @@ module NPU #(
 
     wire [10:0] words_to_4k = (rd_addr[11:2] == 10'd0) ? 11'd1024
                                                        : {1'b0, (10'd0 - rd_addr[11:2])};
-    wire [10:0] cap64       = (words_to_4k > 11'd64) ? 11'd64 : words_to_4k;
-    wire [10:0] burst_words = (rd_rem < cap64) ? rd_rem : cap64;
+    // up to 256-beat bursts (AXI4 INCR limit): one DDR latency per KB, not per 256 B
+    wire [10:0] cap256      = (words_to_4k > 11'd256) ? 11'd256 : words_to_4k;
+    wire [10:0] burst_words = (rd_rem < cap256) ? rd_rem : cap256;
 
     always @(posedge clk or negedge rst_n_l) begin
         if (!rst_n_l) begin
@@ -526,7 +536,7 @@ module NPU #(
                                 rs <= RS_SETUP;
                             end else if (cfg_bias != 32'd0) begin
                                 job <= JOB_BIAS;
-                                rd_addr <= cfg_bias + {rd_t, 5'b0};  // t*TN*4 (TN = 8)
+                                rd_addr <= cfg_bias + {rd_t, 2'b00} * TN;  // t*TN*4
                                 rd_rem <= TN;
                                 rd_off <= 2'd0; rd_tail <= 1'b0;
                                 rs <= RS_AR;
@@ -733,7 +743,8 @@ module NPU #(
     reg q0_wr, q1_wr, q2_wr, q3_wr, q4_wr, q5_wr, q6_wr;         // row m < M
     reg [31:0] q0_addr, q1_addr, q2_addr, q3_addr, q4_addr, q5_addr, q6_addr;
     reg [3:0]  q0_nv, q1_nv, q2_nv, q3_nv, q4_nv, q5_nv, q6_nv;   // valid bytes (1..TN)
-    wire [16:0] nr_left = {1'b0, cfg_nr} - {1'b0, sh_t, 3'b000};   // cfg_nr - t*TN
+    wire [16:0] sh_col  = sh_t * TN;                                // first column of the tile
+    wire [16:0] nr_left = {1'b0, cfg_nr} - sh_col;                  // cfg_nr - t*TN
     reg signed [31:0] q0_x, q1_x;
     reg signed [63:0] q2_p, q3_p;
     reg signed [31:0] q4_s, q5_r;
@@ -756,8 +767,8 @@ module NPU #(
                 q0_x    <= sh_acc[dr_i][dr_j] + sh_bias[dr_j];
                 q0_eor  <= (dr_j == TN - 1);
                 q0_wr   <= (dr_m < cfg_m);
-                q0_addr <= cfg_c + dr_m * cfg_ldc[15:0] + {sh_t, 3'b000};   // + t*TN
-                q0_nv   <= (nr_left >= 17'd8) ? 4'd8 : nr_left[3:0];
+                q0_addr <= cfg_c + dr_m * cfg_ldc[15:0] + {15'd0, sh_col};   // + t*TN
+                q0_nv   <= (nr_left >= TN) ? TN : nr_left[3:0];
                 if (dr_j == TN - 1) begin
                     dr_j <= 0;
                     if (dr_i == TM - 1) begin
@@ -853,7 +864,7 @@ module NPU #(
     // AXI writer: one TN-byte burst per output row
     // ------------------------------------------------------------------
     // One output row segment = nv bytes (nv <= TN; columns >= N are masked)
-    // at any byte address: up to 3 aligned words with byte strobes, split
+    // at any byte address: up to WB aligned words with byte strobes, split
     // into two bursts if it would cross a 4 KiB boundary.
     // Writes are posted: the next segment's AW is issued without waiting for
     // the previous B response (up to B_MAX outstanding, same AXI ID, so the
@@ -865,24 +876,26 @@ module NPU #(
     reg [3:0] b_pend;             // GEMM write bursts awaiting their B response
     localparam [2:0] WS_IDLE = 3'd0, WS_AW = 3'd1, WS_W = 3'd2, WS_B = 3'd3, WS_AW2 = 3'd4;
     reg [2:0] ws;
-    reg [95:0] w_data;            // segment shifted to its byte lane
-    reg [11:0] w_strb;
-    reg [1:0]  w_k;               // beat index into w_data
-    reg [1:0]  w_left;            // beats not yet written
-    reg [1:0]  w_blen;            // beats in the current burst
+    localparam WB = (TN + 6) / 4;  // max beats of one segment (3 at any offset)
+    reg [32*WB-1:0] w_data;       // segment shifted to its byte lane
+    reg [4*WB-1:0]  w_strb;
+    reg [2:0]  w_k;               // beat index into w_data
+    reg [2:0]  w_left;            // beats not yet written
+    reg [2:0]  w_blen;            // beats in the current burst
     reg [31:0] w_base;            // word address of the current burst
-    reg [1:0]  w_beat;
+    reg [2:0]  w_beat;
     reg ws_pop;
     assign wf_pop = ws_pop;
 
     wire [31:0] wq_addr = wf_addr[wf_rp];
     wire [3:0]  wq_nv   = wf_nv[wf_rp];
-    wire [3:0]  wq_tot  = ({2'd0, wq_addr[1:0]} + wq_nv + 4'd3) >> 2;    // 1..3 beats
+    wire [4:0]  wq_tot  = ({3'd0, wq_addr[1:0]} + {1'b0, wq_nv} + 5'd3) >> 2;    // 1..WB beats
     // beats that fit before the next 4 KiB boundary (>= 1)
-    function [1:0] fit4k(input [31:0] base, input [1:0] n);
+    function [2:0] fit4k(input [31:0] base, input [2:0] n);
+        reg [10:0] w2b;
         begin
-            fit4k = (base[11:2] == 10'h3FF) ? 2'd1 :
-                    (base[11:2] == 10'h3FE && n == 2'd3) ? 2'd2 : n;
+            w2b = 11'd1024 - {1'b0, base[11:2]};
+            fit4k = (w2b < {8'd0, n}) ? w2b[2:0] : n;
         end
     endfunction
 
@@ -898,22 +911,22 @@ module NPU #(
                 WS_IDLE: if (wf_count != 0 && !ws_pop && b_pend < B_MAX - 1) begin
                     ws_pop <= 1'b1;
                     if (wf_wr[wf_rp]) begin
-                        w_data <= {32'd0, wf_data[wf_rp]} << {wq_addr[1:0], 3'b000};
-                        w_strb <= ((12'h001 << wq_nv) - 12'h001) << wq_addr[1:0];
+                        w_data <= {{(32*WB-8*TN){1'b0}}, wf_data[wf_rp]} << {wq_addr[1:0], 3'b000};
+                        w_strb <= (({{(4*WB-1){1'b0}}, 1'b1} << wq_nv) - 1'b1) << wq_addr[1:0];
                         w_k    <= 0;
-                        w_left <= wq_tot[1:0];
+                        w_left <= wq_tot[2:0];
                         w_base <= {wq_addr[31:2], 2'b00};
-                        w_blen <= fit4k({wq_addr[31:2], 2'b00}, wq_tot[1:0]);
+                        w_blen <= fit4k({wq_addr[31:2], 2'b00}, wq_tot[2:0]);
                         g_awvalid <= 1'b1;
                         g_awaddr  <= {wq_addr[31:2], 2'b00};
-                        g_awlen   <= {6'd0, fit4k({wq_addr[31:2], 2'b00}, wq_tot[1:0])} - 8'd1;
+                        g_awlen   <= {5'd0, fit4k({wq_addr[31:2], 2'b00}, wq_tot[2:0])} - 8'd1;
                         ws <= WS_AW;
                     end
                 end
                 WS_AW2: begin   // second burst after a 4 KiB split
                     g_awvalid <= 1'b1;
                     g_awaddr  <= w_base;
-                    g_awlen   <= {6'd0, w_left} - 8'd1;
+                    g_awlen   <= {5'd0, w_left} - 8'd1;
                     w_blen    <= w_left;
                     ws <= WS_AW;
                 end
@@ -922,8 +935,8 @@ module NPU #(
                     g_wvalid  <= 1'b1;
                     g_wdata   <= w_data[32*w_k +: 32];
                     g_wstrb   <= w_strb[4*w_k +: 4];
-                    g_wlast   <= (w_blen == 2'd1);
-                    w_beat <= 2'd1;
+                    g_wlast   <= (w_blen == 3'd1);
+                    w_beat <= 3'd1;
                     w_k    <= w_k + 1'b1;
                     ws <= WS_W;
                 end
@@ -932,13 +945,13 @@ module NPU #(
                         g_wvalid <= 1'b0;
                         g_wlast  <= 1'b0;
                         // posted: do not wait for B (counted in b_pend)
-                        w_base <= w_base + {28'd0, w_blen, 2'b00};
+                        w_base <= w_base + {27'd0, w_blen, 2'b00};
                         w_left <= w_left - w_blen;
                         ws <= (w_left == w_blen) ? WS_IDLE : WS_AW2;
                     end else begin
                         g_wdata <= w_data[32*w_k +: 32];
                         g_wstrb <= w_strb[4*w_k +: 4];
-                        g_wlast <= (w_beat == w_blen - 2'd1);
+                        g_wlast <= (w_beat == w_blen - 3'd1);
                         w_beat  <= w_beat + 1'b1;
                         w_k     <= w_k + 1'b1;
                     end
@@ -1124,75 +1137,122 @@ module NPU_EW (
     end
 
     // ---------------- memories ----------------
-    // tables (BRAM), operand buffers (BRAM), chunk buffers (LUTRAM)
+    // tables (BRAM), operand buffers (BRAM), chunk buffers (LUTRAM).
+    // Chunk buffers have two banks (ping-pong, bank = chunk index & 1), so the
+    // reader fills chunk k+1 and the writer drains chunk k-1 while chunk k is
+    // being computed.
     (* ram_style = "block" *) reg [31:0] t1 [0:255];
     (* ram_style = "block" *) reg [31:0] t2 [0:255];
     (* ram_style = "block" *) reg [31:0] bufa [0:511];
     (* ram_style = "block" *) reg [31:0] bufb [0:511];
-    (* ram_style = "distributed" *) reg [31:0] cha [0:CHW-1];
-    (* ram_style = "distributed" *) reg [31:0] chb [0:CHW-1];
-    (* ram_style = "distributed" *) reg [31:0] cho [0:CHW-1];
+    // lane-1 copies for the 2-lane mode (same contents, one read port each)
+    (* ram_style = "block" *) reg [31:0] t1b [0:255];
+    (* ram_style = "block" *) reg [31:0] t2b [0:255];
+    (* ram_style = "block" *) reg [31:0] bufa2 [0:511];
+    (* ram_style = "block" *) reg [31:0] bufb2 [0:511];
+    (* ram_style = "distributed" *) reg [31:0] cha [0:2*CHW-1];
+    (* ram_style = "distributed" *) reg [31:0] chb [0:2*CHW-1];
+    (* ram_style = "distributed" *) reg [31:0] cho [0:2*CHW-1];
 
     // reader write port
     localparam [2:0] D_TAB = 3'd0, D_BUFA = 3'd1, D_BUFB = 3'd2, D_CHA = 3'd3, D_CHB = 3'd4;
     reg [2:0]  rd_dst;
     reg [9:0]  rd_idx;          // word index within the destination
+    reg        rd_bank;         // chunk bank for D_CHA / D_CHB
     reg        mw_v;
     reg [2:0]  mw_dst;
     reg [9:0]  mw_idx;
+    reg        mw_bank;
     reg [31:0] mw_data;
     always @(posedge clk) begin
         if (mw_v) begin
             case (mw_dst)
-                D_TAB:  if (!mw_idx[8]) t1[mw_idx[7:0]] <= mw_data; else t2[mw_idx[7:0]] <= mw_data;
-                D_BUFA: bufa[mw_idx[8:0]] <= mw_data;
-                D_BUFB: bufb[mw_idx[8:0]] <= mw_data;
-                D_CHA:  cha[mw_idx[5:0]] <= mw_data;
-                default: chb[mw_idx[5:0]] <= mw_data;
+                D_TAB:  if (!mw_idx[8]) begin
+                            t1[mw_idx[7:0]] <= mw_data; t1b[mw_idx[7:0]] <= mw_data;
+                        end else begin
+                            t2[mw_idx[7:0]] <= mw_data; t2b[mw_idx[7:0]] <= mw_data;
+                        end
+                D_BUFA: begin bufa[mw_idx[8:0]] <= mw_data; bufa2[mw_idx[8:0]] <= mw_data; end
+                D_BUFB: begin bufb[mw_idx[8:0]] <= mw_data; bufb2[mw_idx[8:0]] <= mw_data; end
+                D_CHA:  cha[{mw_bank, mw_idx[5:0]}] <= mw_data;
+                default: chb[{mw_bank, mw_idx[5:0]}] <= mw_data;
             endcase
         end
     end
 
-    // ---------------- control FSM ----------------
-    localparam [3:0] S_IDLE = 4'd0, S_TAB = 4'd1, S_BUFA = 4'd2, S_BUFB = 4'd3,
-                     S_CHUNK = 4'd4, S_RDA = 4'd5, S_RDB = 4'd6, S_COMP = 4'd7,
-                     S_WR = 4'd8, S_DONE = 4'd9, S_AR = 4'd10, S_R = 4'd11;
+    // ---------------- chunk bookkeeping ----------------
+    // N/4 words in chunks of CHW words; every chunk is full except the last.
+    // rd_k / cp_k / wr_k count chunks fully read / computed / written.
+    //   read  chunk rd_k when rd_k < cp_k + 2 (its bank's previous chunk is computed)
+    //   compute chunk cp_k when cp_k < rd_k and cp_k < wr_k + 2 (output bank free)
+    //   write chunk wr_k when wr_k < cp_k
+    wire [21:0] n_words = c_n[23:2];
+    reg  [16:0] nchunks;
+    reg  [6:0]  last_cw;        // words in the last chunk (1..64)
+    reg  [16:0] rd_k, cp_k, wr_k;
+    wire [6:0]  rd_cw = (rd_k == nchunks - 17'd1) ? last_cw : 7'd64;
+    // Streaming reads are decoupled: chunk ar_k's bursts are issued as soon as
+    // its bank is free (ar_k < cp_k + 2), up to 8 bursts in flight; a burst
+    // queue routes the in-order R beats, and the last burst of a chunk bumps
+    // rd_k (chunk fully read).
+    reg  [16:0] ar_k;
+    wire [6:0]  ar_cw = (ar_k == nchunks - 17'd1) ? last_cw : 7'd64;
+    wire [6:0]  cp_cw = (cp_k == nchunks - 17'd1) ? last_cw : 7'd64;
+    wire [6:0]  wr_cw = (wr_k == nchunks - 17'd1) ? last_cw : 7'd64;
+
+    // ---------------- control FSM (reader) ----------------
+    localparam [3:0] S_IDLE = 4'd0, S_BUFA = 4'd2, S_BUFB = 4'd3, S_STREAM = 4'd4,
+                     S_RB = 4'd5, S_RFIN = 4'd6, S_DONE = 4'd9, S_AR = 4'd10, S_R = 4'd11;
     reg [3:0]  st, st_ret;      // st_ret: where to go after a read job
     reg [31:0] rd_addr;
     reg [10:0] rd_rem;          // words left in the read job
-    reg [31:0] pa, pb, pc;      // FULL stream pointers
-    reg [23:0] left;            // elements left
-    reg [6:0]  cw;              // words in this chunk (1..64)
-    reg        comp_go;         // pulse: start computing a chunk
-    wire       comp_done;
-    reg        wr_go;           // pulse: start writing a chunk
-    wire       wr_done;
+    reg [31:0] pa, pb;          // FULL stream pointers
+    reg [1:0]  ar_ph;           // streaming AR: 0 next chunk, 1 A bursts, 2 B bursts
+    reg [31:0] ar_addr;
+    reg [6:0]  ar_rem;          // words left in this operand of the chunk
+    reg [5:0]  ar_idx;          // word index of the next burst in the chunk
+    reg        q_dst [0:7];     // burst queue: 0 = CHA, 1 = CHB
+    reg        q_bank[0:7];
+    reg [5:0]  q_idx [0:7];
+    reg        q_last[0:7];     // last burst of its chunk
+    reg [2:0]  q_wp, q_rp;
+    reg [3:0]  q_cnt;
+    reg [5:0]  r_off;           // beat within the head burst
+    wire       no_full = (c_ma != M_FULL) && (c_mb != M_FULL);
+    wire [10:0] aw2k = (ar_addr[11:2] == 10'd0) ? 11'd1024 : {1'b0, (10'd0 - ar_addr[11:2])};
+    wire [6:0]  abw  = (aw2k < {4'd0, ar_rem}) ? aw2k[6:0] : ar_rem;
+    wire        s_push = (st == S_STREAM) && arvalid && arready;
+    wire        s_beat = (st == S_STREAM) && rvalid && (q_cnt != 4'd0);
+    wire        s_pop  = s_beat && rlast;
 
     wire [10:0] w2k  = (rd_addr[11:2] == 10'd0) ? 11'd1024 : {1'b0, (10'd0 - rd_addr[11:2])};
     wire [10:0] cap  = (w2k > 11'd64) ? 11'd64 : w2k;
     wire [10:0] bw   = (rd_rem < cap) ? rd_rem : cap;
-    assign rready = (st == S_R);
+    assign rready = (st == S_R) || ((st == S_STREAM) && (q_cnt != 4'd0));
 
     // words needed to cover len bytes starting at byte offset off
     function [10:0] nwords(input [1:0] off, input [11:0] len);
         nwords = ({9'd0, off} + {1'b0, len} + 11'd3) >> 2;
     endfunction
-    wire [23:0] left_w  = left >> 2;
-    wire [6:0]  next_cw = (left_w > 24'd64) ? 7'd64 : left_w[6:0];
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             st <= S_IDLE; st_ret <= S_IDLE; done <= 1'b0;
             arvalid <= 1'b0; araddr <= 0; arlen <= 0;
-            rd_addr <= 0; rd_rem <= 0; rd_dst <= 0; rd_idx <= 0;
-            mw_v <= 1'b0; mw_dst <= 0; mw_idx <= 0; mw_data <= 0;
-            pa <= 0; pb <= 0; pc <= 0; left <= 0; cw <= 0;
-            comp_go <= 1'b0; wr_go <= 1'b0;
+            rd_addr <= 0; rd_rem <= 0; rd_dst <= 0; rd_idx <= 0; rd_bank <= 1'b0;
+            mw_v <= 1'b0; mw_dst <= 0; mw_idx <= 0; mw_bank <= 1'b0; mw_data <= 0;
+            pa <= 0; pb <= 0; nchunks <= 0; last_cw <= 7'd64; rd_k <= 0;
+            ar_k <= 0; ar_ph <= 2'd0; ar_addr <= 0; ar_rem <= 0; ar_idx <= 0;
+            q_wp <= 0; q_rp <= 0; q_cnt <= 0; r_off <= 0;
         end else begin
-            done <= 1'b0; mw_v <= 1'b0; comp_go <= 1'b0; wr_go <= 1'b0;
+            done <= 1'b0; mw_v <= 1'b0;
             case (st)
                 S_IDLE: if (start) begin
-                    pa <= c_a; pb <= c_b; pc <= c_c; left <= c_n;
+                    pa <= c_a; pb <= c_b;
+                    nchunks <= n_words[21:6] + {16'd0, (n_words[5:0] != 6'd0)};
+                    last_cw <= (n_words[5:0] == 6'd0) ? 7'd64 : {1'b0, n_words[5:0]};
+                    rd_k <= 0; ar_k <= 0; ar_ph <= 2'd0;
+                    q_wp <= 0; q_rp <= 0; q_cnt <= 0; r_off <= 0;
                     rd_addr <= c_tab; rd_rem <= 11'd512; rd_dst <= D_TAB; rd_idx <= 0;
                     st <= S_AR; st_ret <= S_BUFA;
                 end
@@ -1205,45 +1265,73 @@ module NPU_EW (
                 S_BUFB: begin
                     if (c_mb != M_FULL) begin
                         rd_addr <= {c_b[31:2], 2'b00}; rd_rem <= nwords(c_b[1:0], c_lenb);
-                        rd_dst <= D_BUFB; rd_idx <= 0; st <= S_AR; st_ret <= S_CHUNK;
-                    end else st <= S_CHUNK;
+                        rd_dst <= D_BUFB; rd_idx <= 0; st <= S_AR; st_ret <= S_STREAM;
+                    end else st <= S_STREAM;
                 end
-                S_CHUNK: begin
-                    if (left == 0) st <= S_DONE;
-                    else begin cw <= next_cw; st <= S_RDA; end
-                end
-                S_RDA: begin
-                    if (c_ma == M_FULL) begin
-                        rd_addr <= pa; rd_rem <= {4'd0, cw}; rd_dst <= D_CHA; rd_idx <= 0;
-                        pa <= pa + {23'd0, cw, 2'b00};
-                        st <= S_AR; st_ret <= S_RDB;
-                    end else st <= S_RDB;
-                end
-                S_RDB: begin
-                    if (c_mb == M_FULL) begin
-                        rd_addr <= pb; rd_rem <= {4'd0, cw}; rd_dst <= D_CHB; rd_idx <= 0;
-                        pb <= pb + {23'd0, cw, 2'b00};
-                        st <= S_AR; st_ret <= S_COMP;
-                    end else begin
-                        st <= S_COMP;
+                S_STREAM: begin
+                    if (wr_k == nchunks) st <= S_DONE;
+                    // ---- AR side ----
+                    case (ar_ph)
+                        2'd0: if (ar_k != nchunks && ar_k < cp_k + 17'd2 && q_cnt <= 4'd4) begin
+                            if (no_full) begin
+                                ar_k <= ar_k + 17'd1; rd_k <= rd_k + 17'd1;
+                            end else if (c_ma == M_FULL) begin
+                                ar_addr <= pa; ar_rem <= ar_cw; ar_idx <= 0;
+                                pa <= pa + {23'd0, ar_cw, 2'b00};
+                                ar_ph <= 2'd1;
+                            end else begin
+                                ar_addr <= pb; ar_rem <= ar_cw; ar_idx <= 0;
+                                pb <= pb + {23'd0, ar_cw, 2'b00};
+                                ar_ph <= 2'd2;
+                            end
+                        end
+                        default: begin
+                            if (!arvalid) begin
+                                arvalid <= 1'b1; araddr <= ar_addr; arlen <= {1'b0, abw} - 8'd1;
+                            end else if (arready) begin
+                                arvalid <= 1'b0;
+                                q_dst[q_wp]  <= (ar_ph == 2'd2);
+                                q_bank[q_wp] <= ar_k[0];
+                                q_idx[q_wp]  <= ar_idx;
+                                q_last[q_wp] <= (ar_rem == abw) && ((ar_ph == 2'd2) || (c_mb != M_FULL));
+                                q_wp <= q_wp + 3'd1;
+                                ar_addr <= ar_addr + {23'd0, abw, 2'b00};
+                                ar_rem  <= ar_rem - abw;
+                                ar_idx  <= ar_idx + abw[5:0];
+                                if (ar_rem == abw) begin
+                                    if (ar_ph == 2'd1 && c_mb == M_FULL) begin
+                                        ar_addr <= pb; ar_rem <= ar_cw; ar_idx <= 0;
+                                        pb <= pb + {23'd0, ar_cw, 2'b00};
+                                        ar_ph <= 2'd2;
+                                    end else begin
+                                        ar_k <= ar_k + 17'd1; ar_ph <= 2'd0;
+                                    end
+                                end
+                            end
+                        end
+                    endcase
+                    // ---- R side: in-order beats of the queued bursts ----
+                    if (s_beat) begin
+                        mw_v <= 1'b1;
+                        mw_dst <= q_dst[q_rp] ? D_CHB : D_CHA;
+                        mw_bank <= q_bank[q_rp];
+                        mw_idx <= {4'd0, q_idx[q_rp] + r_off};
+                        mw_data <= rdata;
+                        r_off <= rlast ? 6'd0 : r_off + 6'd1;
+                        if (rlast) begin
+                            q_rp <= q_rp + 3'd1;
+                            if (q_last[q_rp]) rd_k <= rd_k + 17'd1;
+                        end
                     end
-                    comp_go <= (c_mb != M_FULL);   // else issued on return below
+                    q_cnt <= q_cnt + {3'd0, s_push} - {3'd0, s_pop};
                 end
-                S_COMP: begin
-                    // comp_go is pulsed on entry (from S_RDB or S_R return)
-                    if (comp_done) begin wr_go <= 1'b1; st <= S_WR; end
-                end
-                S_WR: if (wr_done) begin
-                    pc <= pc + {23'd0, cw, 2'b00};
-                    left <= left - {15'd0, cw, 2'b00};
-                    st <= S_CHUNK;
-                end
+                S_RB: st <= S_STREAM;   // unused
+                S_RFIN: st <= S_STREAM; // unused
                 S_DONE: begin done <= 1'b1; st <= S_IDLE; end
                 // ---- generic read job: rd_rem words from rd_addr -> rd_dst ----
                 S_AR: begin
                     if (rd_rem == 0) begin
                         st <= st_ret;
-                        if (st_ret == S_COMP) comp_go <= 1'b1;
                     end else if (!arvalid) begin
                         arvalid <= 1'b1; araddr <= rd_addr; arlen <= bw[7:0] - 8'd1;
                     end else if (arready) begin
@@ -1254,7 +1342,8 @@ module NPU_EW (
                     end
                 end
                 S_R: if (rvalid) begin
-                    mw_v <= 1'b1; mw_dst <= rd_dst; mw_idx <= rd_idx; mw_data <= rdata;
+                    mw_v <= 1'b1; mw_dst <= rd_dst; mw_idx <= rd_idx; mw_bank <= rd_bank;
+                    mw_data <= rdata;
                     rd_idx <= rd_idx + 1'b1;
                     if (rlast) st <= S_AR;
                 end
@@ -1264,18 +1353,34 @@ module NPU_EW (
     end
 
     // ---------------- compute pipeline ----------------
-    reg        cp_act;
+    // One chunk at a time: the next chunk starts once every output byte of
+    // the current one is in its cho bank.
+    // 2-lane mode (COLS >= 2): elements e, e+1 (e even) are issued together;
+    // they share the chunk word; lane 1's column / row is the next element's
+    // (wrapping to the next row at the end of a row).
+    reg        c_l2;
+    reg        cp_busy;
+    reg        cp_bank;         // bank of the chunk being computed
+    reg        comp_go;         // first cycle of a chunk
     reg [8:0]  cp_e;            // element index in chunk
     reg [8:0]  cp_ne;           // elements in chunk
     reg [15:0] col;             // persists across chunks
     reg [23:0] row;
     reg [8:0]  out_cnt;         // elements written to cho
-    assign comp_done = cp_act && (out_cnt == cp_ne) && !comp_go;
 
     wire [11:0] ia = (c_ma == M_COL) ? {c_a[1:0]} + col[11:0] :
                      (c_ma == M_ROW) ? {c_a[1:0]} + row[11:0] : {10'd0, c_a[1:0]};
     wire [11:0] ib = (c_mb == M_COL) ? {c_b[1:0]} + col[11:0] :
                      (c_mb == M_ROW) ? {c_b[1:0]} + row[11:0] : {10'd0, c_b[1:0]};
+    // lane 1 = element e+1: next column, wrapping to column 0 of the next row
+    wire        wrap1 = (col == c_cols - 16'd1);
+    wire [11:0] col1  = wrap1 ? 12'd0 : col[11:0] + 12'd1;
+    wire [11:0] row1  = wrap1 ? row[11:0] + 12'd1 : row[11:0];
+    wire [11:0] ia_1 = (c_ma == M_COL) ? {10'd0, c_a[1:0]} + col1 :
+                       (c_ma == M_ROW) ? {10'd0, c_a[1:0]} + row1 : {10'd0, c_a[1:0]};
+    wire [11:0] ib_1 = (c_mb == M_COL) ? {10'd0, c_b[1:0]} + col1 :
+                       (c_mb == M_ROW) ? {10'd0, c_b[1:0]} + row1 : {10'd0, c_b[1:0]};
+    wire [16:0] col2  = {1'b0, col} + 17'd2;   // 2-lane column advance
 
     // stage 0 -> 1: addresses
     reg        v1; reg [5:0] w1; reg [1:0] e1; reg [8:0] ba1, bb1; reg [1:0] sa1, sb1;
@@ -1296,25 +1401,47 @@ module NPU_EW (
     reg signed [31:0] q4s, q5r;
     reg        [7:0]  q6b;
     reg        q1v;
+    // lane 1 (same stages)
+    reg [8:0]  ba1_1, bb1_1; reg [1:0] sa1_1, sb1_1, sa2_1, sb2_1;
+    reg [31:0] wa2_1, wb2_1, bufa_q1, bufb_q1;
+    reg [7:0]  ta3_1, tb3_1;
+    reg signed [31:0] x4_1, y4_1, s5_1, mx5_1, my5_1, s6_1, s7_1, p6_1, p7_1;
+    reg signed [31:0] raw8_1, q1x_1, q4s_1, q5r_1;
+    reg signed [63:0] q2p_1, q3p_1;
+    reg        [7:0]  q6b_1;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            cp_act <= 0; cp_e <= 0; cp_ne <= 0; col <= 0; row <= 0;
+            cp_busy <= 1'b0; cp_bank <= 1'b0; comp_go <= 1'b0; cp_k <= 0; c_l2 <= 1'b0;
+            cp_e <= 0; cp_ne <= 0; col <= 0; row <= 0;
             v1 <= 0; v2 <= 0; v3 <= 0; v4 <= 0; v5 <= 0; v6 <= 0; v7 <= 0; v8 <= 0;
             q1v <= 0; q2v <= 0; q3v <= 0; q4v <= 0; q5v <= 0; q6v <= 0;
         end else begin
-            if (st == S_IDLE && start) begin col <= 0; row <= 0; end
-            // ---- stage 0: issue ----
+            comp_go <= 1'b0;
             v1 <= 1'b0;
-            if (comp_go) begin
-                cp_act <= 1'b1; cp_e <= 0; cp_ne <= {cw, 2'b00};
-            end else if (cp_act && cp_e != cp_ne) begin
+            if (st == S_IDLE && start) begin
+                col <= 0; row <= 0; cp_k <= 0; cp_busy <= 1'b0;
+                c_l2 <= (c_cols >= 16'd2);
+            end else if (!cp_busy) begin
+                if (cp_k < rd_k && cp_k < wr_k + 17'd2) begin
+                    cp_busy <= 1'b1; cp_bank <= cp_k[0]; comp_go <= 1'b1;
+                    cp_e <= 0; cp_ne <= {cp_cw, 2'b00};
+                end
+            end else if (!comp_go && cp_e != cp_ne) begin
+                // ---- stage 0: issue (1 or 2 elements) ----
                 v1   <= 1'b1;
-                cp_e <= cp_e + 1'b1;
-                if (col == c_cols - 16'd1) begin col <= 0; row <= row + 1'b1; end
-                else col <= col + 1'b1;
-            end else if (cp_act && st != S_COMP && !comp_go) begin
-                cp_act <= 1'b0;
+                if (c_l2) begin
+                    cp_e <= cp_e + 9'd2;
+                    if (col2 >= {1'b0, c_cols}) begin
+                        col <= col2[15:0] - c_cols; row <= row + 1'b1;
+                    end else col <= col2[15:0];
+                end else begin
+                    cp_e <= cp_e + 1'b1;
+                    if (col == c_cols - 16'd1) begin col <= 0; row <= row + 1'b1; end
+                    else col <= col + 1'b1;
+                end
+            end else if (!comp_go && out_cnt == cp_ne) begin
+                cp_busy <= 1'b0; cp_k <= cp_k + 17'd1;
             end
             v2 <= v1; v3 <= v2; v4 <= v3; v5 <= v4; v6 <= v5; v7 <= v6; v8 <= v7;
             q1v <= v8; q2v <= q1v; q3v <= q2v; q4v <= q3v; q5v <= q4v; q6v <= q5v;
@@ -1330,8 +1457,8 @@ module NPU_EW (
         ba1 <= ia[10:2]; sa1 <= ia[1:0];
         bb1 <= ib[10:2]; sb1 <= ib[1:0];
         // stage 1: read operand words
-        cha_q  <= cha[w1];
-        chb_q  <= chb[w1];
+        cha_q  <= cha[{cp_bank, w1}];
+        chb_q  <= chb[{cp_bank, w1}];
         bufa_q <= bufa[ba1];
         bufb_q <= bufb[bb1];
         sa2 <= (c_ma == M_FULL) ? e1 : sa1;
@@ -1378,6 +1505,51 @@ module NPU_EW (
         end
     end
 
+    // lane 1 datapath (2-lane mode only; ignored otherwise)
+    always @(posedge clk) begin
+        ba1_1 <= ia_1[10:2]; sa1_1 <= ia_1[1:0];
+        bb1_1 <= ib_1[10:2]; sb1_1 <= ib_1[1:0];
+        bufa_q1 <= bufa2[ba1_1];
+        bufb_q1 <= bufb2[bb1_1];
+        sa2_1 <= (c_ma == M_FULL) ? {e1[1], 1'b1} : sa1_1;
+        sb2_1 <= (c_mb == M_FULL) ? {e1[1], 1'b1} : sb1_1;
+        wa2_1 = (c_ma == M_FULL) ? cha_q : bufa_q1;
+        wb2_1 = (c_mb == M_FULL) ? chb_q : bufb_q1;
+        ta3_1 <= wa2_1[8*sa2_1 +: 8] ^ 8'h80;
+        tb3_1 <= wb2_1[8*sb2_1 +: 8] ^ 8'h80;
+        x4_1 <= t1b[ta3_1];
+        y4_1 <= t2b[tb3_1];
+        s5_1  <= (c_op == 2'd0) ? (x4_1 + y4_1) : (x4_1 - y4_1);
+        mx5_1 <= (c_op == 2'd2) ? x4_1 : (x4_1 - y4_1);
+        my5_1 <= (c_op == 2'd2) ? y4_1 : (x4_1 - y4_1);
+        s6_1 <= s5_1; p6_1 <= mx5_1 * my5_1;
+        s7_1 <= s6_1; p7_1 <= p6_1;
+        raw8_1 <= c_op[1] ? p7_1 : s7_1;
+        q1x_1 <= raw8_1 <<< c_ls;
+        q2p_1 <= q1x_1 * c_mult;
+        q3p_1 <= q2p_1;
+        begin : ew_srdhm_1
+            reg signed [63:0] s;
+            s = q3p_1 + (q3p_1[63] ? (64'sd1 - 64'sd1073741824) : 64'sd1073741824);
+            s = s + (s[63] ? 64'sd2147483647 : 64'sd0);
+            q4s_1 <= s[62:31];
+        end
+        begin : ew_rdbpot_1
+            reg signed [31:0] mask, rem, thr;
+            mask = (32'sd1 <<< c_rs) - 32'sd1;
+            rem  = q4s_1 & mask;
+            thr  = (mask >>> 1) + (q4s_1[31] ? 32'sd1 : 32'sd0);
+            q5r_1 <= (q4s_1 >>> c_rs) + ((rem > thr) ? 32'sd1 : 32'sd0);
+        end
+        begin : ew_clamp_1
+            reg signed [31:0] v;
+            v = q5r_1 + c_ooff;
+            if (v < c_amin) v = c_amin;
+            if (v > c_amax) v = c_amax;
+            q6b_1 <= v[7:0];
+        end
+    end
+
     // pack output bytes into cho words
     reg [23:0] pk;
     always @(posedge clk or negedge rst_n) begin
@@ -1385,7 +1557,10 @@ module NPU_EW (
             out_cnt <= 0; pk <= 0;
         end else begin
             if (comp_go) out_cnt <= 0;
-            else if (q6v) begin
+            else if (q6v && c_l2) begin
+                if (!out_cnt[1]) pk[15:0] <= {q6b_1, q6b};
+                out_cnt <= out_cnt + 9'd2;
+            end else if (q6v) begin
                 case (out_cnt[1:0])
                     2'd0: pk[7:0]   <= q6b;
                     2'd1: pk[15:8]  <= q6b;
@@ -1397,35 +1572,40 @@ module NPU_EW (
         end
     end
     always @(posedge clk) begin
-        if (q6v && out_cnt[1:0] == 2'd3) cho[out_cnt[7:2]] <= {q6b, pk};
+        if (q6v && (c_l2 ? out_cnt[1] : (out_cnt[1:0] == 2'd3)))
+            cho[{cp_bank, out_cnt[7:2]}] <= c_l2 ? {q6b_1, q6b, pk[15:0]} : {q6b, pk};
     end
 
     // ---------------- writer ----------------
+    // Drains computed chunks in order; w_addr runs on across chunks.
     localparam [1:0] W_IDLE = 2'd0, W_AW = 2'd1, W_W = 2'd2, W_B = 2'd3;
     reg [1:0]  ws;
     reg [31:0] w_addr;
     reg [6:0]  w_rem;           // words left in the chunk
     reg [6:0]  w_idx;           // cho word index
+    reg        w_bank;
     reg [6:0]  w_blen;          // beats in this burst
     reg [6:0]  w_beat;
-    reg        w_fin;
-    assign wr_done = w_fin;
-    assign wdata = cho[w_idx[5:0]];
+    assign wdata = cho[{w_bank, w_idx[5:0]}];
     wire [10:0] ww2k = (w_addr[11:2] == 10'd0) ? 11'd1024 : {1'b0, (10'd0 - w_addr[11:2])};
     wire [6:0]  wbw  = ({4'd0, w_rem} < ww2k) ? w_rem : ww2k[6:0];
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            ws <= W_IDLE; w_addr <= 0; w_rem <= 0; w_idx <= 0; w_blen <= 0; w_beat <= 0; w_fin <= 0;
+            ws <= W_IDLE; w_addr <= 0; w_rem <= 0; w_idx <= 0; w_bank <= 1'b0;
+            w_blen <= 0; w_beat <= 0; wr_k <= 0;
             awvalid <= 0; awaddr <= 0; awlen <= 0; wvalid <= 0; wlast <= 0;
         end else begin
-            w_fin <= 1'b0;
             case (ws)
-                W_IDLE: if (wr_go) begin
-                    w_addr <= pc; w_rem <= cw; w_idx <= 0; ws <= W_AW;
+                W_IDLE: begin
+                    if (st == S_IDLE && start) begin
+                        wr_k <= 0; w_addr <= c_c;
+                    end else if (wr_k < cp_k) begin
+                        w_rem <= wr_cw; w_idx <= 0; w_bank <= wr_k[0]; ws <= W_AW;
+                    end
                 end
                 W_AW: begin
                     if (w_rem == 0) begin
-                        w_fin <= 1'b1; ws <= W_IDLE;
+                        wr_k <= wr_k + 17'd1; ws <= W_IDLE;
                     end else if (!awvalid) begin
                         awvalid <= 1'b1; awaddr <= w_addr; awlen <= {1'b0, wbw} - 8'd1;
                         w_blen <= wbw;

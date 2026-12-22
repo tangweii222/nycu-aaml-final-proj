@@ -1,4 +1,4 @@
-# BERT-Medium NPU — 設計與進度（2026-12-21，Day 3：硬體 element-wise / softmax engine、GEMM 任意對齊、GEMM posted writes、strided copy engine）
+# BERT-Medium NPU — 設計與進度（2026-12-22，Day 6：EW pipeline / 2-lane、walk-invalidate、GEMM TN = 13、D-cache-only fence、table 不複製）
 
 > 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
 
@@ -23,6 +23,9 @@
 | Day 5：Attention 等價簡化（常數 scale 的層跳過 Q/K/QKᵀ，P、PV、FC_O 只算一列） | ✅ | board **5/5 PASS**；5 筆 **434.2 M cycles、6.202 s @70 MHz**（−15.2%）；只改軟體，見 §3.6、§6.7 |
 | Day 5（續）：MEAN 的 row sum 上 NPU（copy engine 的 RUN_SUM 模式） | ✅ | board **5/5 PASS**；5 筆 **472.3 M cycles、6.746 s @70 MHz**（−7.8%）；Vivado **WNS +0.023 ns、WHS +0.006 ns**，見 §3.7、§6.8 |
 | Day 5（合併）：Attention 等價簡化 + MEAN RUN_SUM | ✅ | board **5/5 PASS**；5 筆 **393.4 M cycles、5.621 s @70 MHz**（相對 70 MHz 基準 −23.2%，相對只有 attention 簡化 −9.4%），見 §6.9 |
+| Day 6：EW pipeline、2-lane、decoupled reads，fence.i walk 順便 invalidate，GEMM 256-beat bursts | ✅ | board **5/5 PASS**；5 筆 **213.2 M cycles、3.045 s**；Vivado **WNS +0.180 ns、WHS +0.007 ns**，見 §3.8、§6.10 |
+| Day 6（續）：GEMM TN 8 → 12 → **13**、每個 op 只做一次 walk、D-cache-only fence、EW / SM table 不再複製、GATHER 上 NPU、TANH LUT、table 改在 Prepare 建 | ✅ | board 5/5 PASS；153.45 M cycles、2.192 s，見 §3.8、§6.10 |
+| Day 6（晚）：MEAN 門檻表、RSQRT / scalar LUT 在 Prepare 建、softmax reciprocal inline + 重用、RESHAPE 不複製、常數層 head merge 只搬第 0 列、去掉迴圈除法 | ✅ | board **5/5 PASS**；5 筆 **139.59 M cycles、1.994 s @70 MHz**（相對 Day 5 −64.5%，不帶任何 `-D`，連跑兩次相同）；bitstream 未變（WNS +0.022 ns、WHS +0.017 ns），見 §3.9、§6.10。**低於 2 s**，餘裕約 0.4 M |
 
 ## 2. 模型剖析（host，`bert_host --ops` / `--prof`）
 
@@ -139,6 +142,72 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **先試過、但被捨棄的純軟體做法**：用 softmax engine 算 `Σ acc[max − x]`（`acc[d] = d`），每個 row 跑兩次 stats 來解出 max。結果正確，但每次 stats 每元素要 2 cycles 以上，板上反而變慢（512.2 M → 526.4 M）。
 * **RTL sim**：125×512 的 RUN_SUM 16.1 K cycles（3.98 B/cycle，0% stall）；200 個隨機 RUN_SUM（最多 1,200 rows，每次之後接一個一般 copy 確認模式有切回）× 5 組 seed / latency（含 `NPU_MAXR/MAXW = 2`），全部 PASS、0 protocol error。
 * **成本**：SoC LUT 37,317（58.9%）；WNS +0.023 ns、WHS +0.006 ns @70 MHz。
+
+### 3.8 Day 6：EW / GEMM 吞吐量、cache 維護與 table 搬移（2026-12-22，未 commit）
+
+依量測到的瓶頸逐項處理。每一項都先跑 host（bit-exact）和 RTL sim，再上板。
+
+**硬體（`Platform/hw/srcs/NPU.v`）**
+
+* **EW pipeline**：讀 / 算 / 寫三段以 64-word chunk 為單位重疊（chunk buffer 兩個 bank 做 ping-pong）。
+* **EW 2-lane**：`c_cols >= 2` 時每 cycle 算 2 個元素。table、operand buffer 各複製一份（`t1b`、`t2b`、`bufa2`、`bufb2`），讓兩個 lane 各有一個 read port；lane 1 自己追蹤 column / row 的換列。
+* **EW decoupled reads**：`S_STREAM` 中的 AR 不等前一個 chunk 讀完。burst queue 有 8 個 entry（`q_dst / q_bank / q_idx / q_last`），依序分派 R beat；一個 chunk 的最後一個 burst 收齊時 `rd_k + 1`。
+* **GEMM reader**：burst 上限 64 → 256 beats。
+* **GEMM TN 8 → 12 → 13**（4 × 13 PE、208 MAC/cycle）：
+  * `NT_RECIP = ceil(2^16 / TN)`，`nt_total = (cfg_n * NT_RECIP) >> 16`（N 為 TN 的倍數，不需要除法器）。
+  * bias 位址 `cfg_bias + 4·t·TN`，`sh_col = sh_t·TN`。
+  * writer 一般化：`WB = (TN + 6) / 4` beats，`w_data / w_strb` 依 WB 調整寬度。
+  * `generate if (TN != 13)` 會實例化一個不存在的 module，讓 TN 與 `npu_gemm.h` 的 `NPU_TN` 不一致時 elaboration 直接失敗。
+* **CPU：fence.i walk 順便 invalidate**（`sources_1/imports/dcache_pro.v`）：`CL_SCAN` 時，若 set 中沒有 dirty way，就把兩個 way 都設為 invalid。整個 walk 因此變成「全 cache 寫回 + invalidate」。
+* **CPU：D-cache-only fence**（`sources_1/imports/Control.v`）：imm[11:0] ≠ 0 的 fence.i（RISC-V 保留給更細的 fence 的欄位）照樣執行 D-cache walk，但不 invalidate I-cache、也不 refetch。driver 用 `.word 0x0010100F`（imm = 1）。不認得這個 decode 的 CPU 會當成一般 fence.i，結果仍然正確，只是比較慢。
+
+**軟體（`Platform/sw/project/`）**
+
+* **一個 op 只做一次 walk**：`npu_cache.h` 的 `npu_cache_walk_batch(最大 range)`。最大的 range ≥ 4 KiB 時只發一次 fence，其餘 range 不再個別做 cbo，否則每個 range 各做一次 walk。EW、SM、CP、GEMM 都改用它。
+* **table 不複製**（本日最有效的軟體修改）：
+  * 原因：每個 NPU op 的 walk 都會把 D-cache 清空，所以下一個 op 一開始搬 2 KB table 的每一行都會 miss，約 55 cycles / 32 B line。
+  * 板上量測（`NPU_OP_PROFILE` 的 `NPU EW table copy`）：`npu_ew_int8` 內複製到 `s_tables` 每次約 10 K cycles；加上 `fast_ops` 先從 `SideTable` 複製到 stack，每個 EW op 在 NPU 之外多花 15–25 K。
+  * 改法：EW reader 本來就能從任何 4-byte 對齊的位址讀 table，所以直接把 caller 的指標交給 NPU。`fast_ops` 依參數組（key 8 個 int32）把 512-entry 的 NPU table 存在 `.bss` 的 `s_ewtab[128][512]`，命中時 CPU 完全不碰 table 資料。Softmax 的 `SmTables` 改成 `acc`、`exp_raw` 相鄰，也直接交給 NPU。
+* **GATHER（embedding）上 NPU**：`fast_ops::GatherRowsInt8`，每個 token 一次 CP copy（512 B），共用一次 walk。
+* **TANH LUT**（pooler，每筆 512 個元素）：int8 TANH 的輸出只由輸入 byte 決定，所以把 reference 本身跑一次 256 個值當作 table。結果必然 bit-exact。
+* **table 在 Prepare 建**（官方允許：在 `AllocateTensors` 把 requant 參數展開成 LUT，不計時）：ADD / SUB / SQDIFF 的 NPU table（`fast_ops::PrewarmAddLikeTables`，呼叫點在 `add_common.cc`、`sub_common.cc`、`squared_difference.cc` 的 Prepare）、softmax table（`PrewarmSoftmaxTables`，在 `softmax_common.cc`）、TANH LUT（`tanh.cc` 的 `TanhPrepare`）。Eval 用同一個 key 查表，查不到時照舊當場建，所以結果不變。第一筆從 33.50 M 降到 31.01 M。
+* **GEMM B overread 上限 4 KiB → 16 KiB**：TN = 13 時 FFN2（N = 512 → 520，ldb = 2048）的 B tile 會多讀 8 × 2048 = 16 KiB。linker 在 `.bss` 後放了 64 MB heap + 64 MB stack，全在 DDR，所以讀得到。之前因為超過 4 KiB，FFN2 退回 CPU（host 每 5 筆 40 次 fallback）。
+* **其他**：Softmax table 依參數快取；row-0 softmax 只對用到的 row 做 cache 維護；`TryScalar` 在 `flat < 256` 時直接算、不建 256-entry LUT；broadcast 層的 FC_O 只算 row 0（`cls_skip` 的 `bcast` 也設 `row0`）；`elementwise.cc` 的 RSQRT 依輸入 byte memoize。
+* **TFLM 修改的位置**：`gather.cc`、`tanh.cc`、`elementwise.cc` 依官方 Files 規定放在 `Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/`，`tflite-micro/` 的原檔維持不變。host 和 firmware 都會用 patch 覆蓋（`make prepare-src`、host `sync`）。
+
+**試過但放棄**
+
+* **EW chunk buffer 改成 4 個 bank**（read 可以超前 compute 3 個 chunk）：RTL sim 的 full+full 從 0.64 → 0.58 cycles/元素（rlat = 40），其他模式本來就約 0.58。但 Vivado **WNS −0.222 ns**，168 個 failing endpoints，全在 CPU（`m_EX/reg_rs2` → `m_inst_buf/m_pc_queue` CE，18 levels，routing 佔 78%）。已還原。CPU 這條路徑的 slack 會隨 NPU 的 placement 變動，之後要改 NPU，建議先處理它。
+
+**⚠️ Vivado 陷阱：TN 被舊的 generated output 固定住**
+
+* 現象：改了 `NPU.v` 的 TN，synth log 仍顯示 `Parameter TN bound to: 12`，或 guard 擋下 elaboration。
+* 原因：Vivado build 後會改寫 `bd/MMIO/ip/MMIO_NPU_0_0/MMIO_NPU_0_0.xci`，寫入 `"TN": <當時的值>`；`hw/CUSTOM_SoC.gen/.../MMIO_NPU_0_0.v`（`.TN(12)`）和 `bd/MMIO/ipshared` 也帶著舊值。
+* 處理：`git checkout` 該 `.xci`（HEAD 版沒有 TN 參數），並移除 `hw/CUSTOM_SoC.gen` 與 `hw/srcs/sources_1/bd/MMIO/ipshared`（都在 `.gitignore`，build 時會重建）。
+* **不要 commit Vivado 改過的 `.xci` / `.bd`**。全新 clone 沒有這些檔案，會直接用 `NPU.v` 的預設值 TN = 13。
+
+**⚠️ 程式陷阱**：`RuntimeShape shape({256})` 呼叫的是 `RuntimeShape(int dimensions_count)`，flat size 為 0。要寫成 `RuntimeShape(1, 256)`。TANH LUT 第一版因此在 host 0/5 FAIL。
+
+**RTL sim**：TN = 13 + EW 2-lane / decoupled reads，seed 1–4 各 2,205 個案例，加上 rlat = 40 / 60、`NPU_MAXR = NPU_MAXW = 2` 各 1,705 個，全部 PASS、0 protocol error。另外修了 testbench `run_cp_random` 的一個 bug：抽到的 buffer 超出 8 MB 記憶體模型時會 segfault，現在改成重抽。stall 用的 `rnd()` 也會影響後續 case 的抽樣，所以 RTL timing 改變時才會觸發。
+
+### 3.9 Day 6 晚：CPU 端固定成本（2026-12-22，未 commit，只改軟體）
+
+板上 profile 顯示，剩下的時間很多不在 NPU，而在 CPU 端每個 op、每個 row 的固定成本。這顆 CPU 有兩個特性：每次 NPU walk 之後 D-cache 是空的（每條 32 B line miss 約 55 cycles），以及 SRT 除法器很慢（每次約 34 cycles）。以下每一項都在 host 上與 TFLM reference 逐 byte 比對，或做窮舉驗證。
+
+| 項目 | 做法 | 位置 | 效益（5 筆） |
+|---|---|---|---|
+| MEAN finalize | 輸出對 row sum 單調，Prepare 時算出 255 個門檻（`MeanThr`）。Eval 先用 32-bit 定點估計，再對門檻修正（平均 0.25 步）。host 自測對每個 call 的所有可能 sum 窮舉比對 reference | `fast_ops.cc` `MeanThrFor` / `MeanThrEval`、`tflm_patches/.../reduce_common.cc` | finish 5.1 M → 1.8 M |
+| RSQRT | 原本的 memo 改成 Prepare 時填滿 256 個值 | `tflm_patches/.../elementwise.cc` `RsqrtFillLut` | 1.2 M → 0.45 M |
+| scalar 運算元的 ADD / SUB / MUL（如 LN 的 `+ eps`） | 輸出 LUT 依（參數、哪一側、值）快取；常數 scalar 在 Prepare 建好 | `fast_ops.cc` `ScalarLut`、`add_common.cc`、`sub_common.cc`、`mul_common.cc` | 約 −1 M |
+| softmax reciprocal | `GetReciprocal` 改成 inline exact 版（`fast_recip.h`；libgcc 的 `__clzsi2` 查表，walk 後必 miss）。host 對 `[1, 2^31-1]` 所有輸入窮舉比對 TFLM。layer 2、5 約 85% 的 row 和前一列相同，所以 `sum_raw` 相同時直接重用上一列結果 | `fast_ops.cc`、`fast_recip.h` | recip 3.4 M → 0.56 M |
+| RESHAPE 不複製 | `cls_skip::Plan()` 找出「輸出只給下一個 op」或「輸入只由上一個 FC / TRANSPOSE 寫、只給這個 RESHAPE」的節點。執行期確認 buffer 與當下 live tensor 不重疊後，改成共用 buffer（第一次 invoke 仍複製）。20 個候選中 12 個成立 | `cls_skip.cc` `AliasNext` / `ForwardAliasLive`、`tflm_patches/.../reshape.cc` | 約 −1.2 M |
+| 常數層 head merge | FC_O 在常數層只讀第 0 列，所以 PV 後的 TRANSPOSE / RESHAPE 只產生第 0 列（512 B）。用 `--dump` 比對所有 hidden state hash，和 `--no-attn` 完全相同 | `cls_skip.cc` `g_slice0_axis`、`fast_ops::TransposeInt8Slice0`、`transpose.cc`、`reshape.cc` | 約 −1.6 M |
+| 去掉迴圈除法 | row-0-only 的 softmax / MEAN / RSQRT 原本每列算一次 `i % row_period`，改成直接跨步 | `fast_ops.cc`、`elementwise.cc` | softmax 常數層 54K → 19K / call |
+| 小型 row-0 ADD / MUL | 實際只算 1,000 個元素，卻依完整大小（125,000）選了建大表的路徑。改用實際元素數判斷，並記住相鄰元素相同 operand 的結果 | `fast_ops.cc` `AddLike`、`MulInt8Impl` | 約 −0.9 M |
+
+**試過但無效**：MEAN finalize 第一版粗粒度表在門檻很密時要走很多步（finish 3.2 M → 8.8 M）；第一版定點估計以 sum = 0 為基準，但那裡輸出已經飽和，估計偏得很遠（→ 19.5 M）。softmax 重複 row 去重：CPU 讀一列並比對約 480 cycles，命中只省約 590，不划算。
+
+**⚠️ 程式陷阱**：這個 toolchain 的 `<cmath>` 沒有 `std::llround`。
 
 ## 4. 驗證
 
@@ -332,7 +401,51 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * 對照：只有 attention 簡化的軟體在同一個 bitstream 上 5/5 PASS、434,203,663 cycles，與舊 bitstream 的 434,181,753 幾乎相同，表示 RUN_SUM 的硬體改動不影響其他路徑。
 * ⚠️ **Build 陷阱**：`Platform/sw/Makefile` 只在 build 目錄第一次建立時把 `tflite-micro/` 複製到 `Platform/build/sw/src`（`$(TFLM_SRC_STAMP)` 規則的 `if [ ! -d ... ]`），之後改 `tflite-micro/` 底下的 kernel 不會同步。第一次合併時在舊的 build 目錄增量編譯，`fully_connected.cc` / `add.cc` / `reshape.cc` 仍是 attention 簡化之前的版本：Q/K FC 沒跳過（+20 M cycles），FC_O 只算 row 0 卻沒有複製到其他 row，結果 **0/5 FAIL**。**改過 `tflite-micro/` 之後先 `rm -rf Platform/build/sw` 再 build。** 助教 clone 後是全新 build，不受影響。
 
+### 6.10 Day 6（board，70 MHz）
+
+每一步都是 5/5 PASS。「正式」= 非 profile build（當時用 `-DNPU_DCACHE_WALK_INVALIDATES=1`；現在 `npu_cache.h` 的預設已改成 1，助教直接 `make prog` 就是這個設定），「profile」= 再加 `-DNPU_OP_PROFILE=1`（多約 3%）。
+
+| 步驟（累加） | bitstream WNS / WHS | 5 筆 cycles | 秒數 |
+|---|---|---:|---:|
+| Day 5 合併版（§6.9） | +0.023 / +0.006 | 393.4 M | 5.621 s |
+| 軟體：softmax table 快取、row-0 softmax、小 scalar op 直接算、broadcast 層 FC_O 只算 row 0 等 | 同上 | 290.1 M（profile） | — |
+| EW pipeline | +0.163 / +0.011 | 252.9 M（profile） | — |
+| EW 2-lane + walk 順便 invalidate | +0.128 / +0.011 | 222.0 M | 3.171 s |
+| EW 奇數欄 / decoupled reads、GEMM 256-beat bursts | +0.180 / +0.007 | 213.2 M | 3.045 s |
+| GEMM TN = 12、每個 op 只做一次 walk | +0.081 / +0.009 | 181.2 M | 2.588 s |
+| D-cache-only fence（`fence.i` imm = 1） | +0.143 / +0.010 | 175.7 M | 2.509 s |
+| EW table 依參數快取、不複製 | 同上 | 164.4 M | 2.348 s |
+| GEMM TN = 13、SM table 不複製、GATHER 上 NPU | **+0.022 / +0.017** | 157.7 M | 2.253 s |
+| TANH LUT（TFLM 修改放 `tflm_patches/`） | 同上 | 155.9 M | 2.226 s |
+| ADD / SUB / SQDIFF table 改在 Prepare 建 | 同上 | 153.8 M | 2.197 s |
+| softmax table、TANH LUT 也改在 Prepare 建 | 同上 | 153.6 M | 2.194 s |
+| 同上，**不帶任何 `-D`**（等同助教 `make prog`；walk-invalidate 預設改成 1） | 同上 | 153.45 M | 2.192 s |
+| RSQRT / scalar LUT 在 Prepare 建、MEAN 門檻表 | 同上 | 148.91 M | 2.127 s |
+| softmax reciprocal inline | 同上 | 147.80 M | 2.111 s |
+| RESHAPE 不複製 | 同上 | 146.62 M | 2.094 s |
+| reciprocal 重用、MEAN 定點估計 | 同上 | 143.45 M | 2.049 s |
+| 去掉迴圈除法、小型 ADD 用快速 requant | 同上 | 142.17 M | 2.030 s |
+| 小型 row-0 ADD / MUL 相鄰結果重用 | 同上 | 141.28 M | 2.018 s |
+| 常數層 head merge 只搬第 0 列（**最終**，連跑兩次相同） | 同上 | **139.59 M** | **1.994 s** |
+
+* 最終 build 每筆 cycles 約 28.4 M（第一筆）、27.8 M × 4。輸出與 golden 一致，host 的 raw output bytes 與 Day 5 逐 byte 相同。
+* 資源（TN = 13）：LUT 44,214（69.7%）、BRAM 101（74.8%）、DSP 206（85.8%）。同樣的 PE 數，build 7 被 map 成 DSP 238，表示 Vivado 會在 DSP 與 LUT 乘法器之間切換，utilization 會隨 build 變動。
+* profile（TANH LUT 那一版，5 筆 160.8 M）：FC 72.9 M（46.2%）、ADD 18.9 M、MUL 16.2 M、BMM 12.5 M、SOFTMAX 10.0 M、MEAN 8.9 M、SUB 5.1 M、SQDIFF 4.9 M、TRANSPOSE 3.3 M、RESHAPE 3.0 M、RSQRT 1.2 M。
+  * GEMM RUN 80.7 M。FFN1 194.5 MAC/cycle（峰值 208），已經是 compute-bound。
+  * EW 在 NPU 上 27.0 M，跑 37.35 M 個元素，約 0.72 cycles/元素（full+full 約 0.81，col / row 模式 0.59–0.69）。RTL sim 在 rlat = 40 時約 0.58–0.64。
+  * Softmax：板上約 857 cycles/row（125 元素，含 CPU 每 row 算 `GetReciprocal`）；RTL sim 是 366。
+
 ## 7. 下一步優化（供分工討論）
+
+**2026/12/22 更新**：已達 139.59 M cycles（1.994 s），低於 2 s，但餘裕只有約 0.4 M。若要再往下壓，剩下的大項依序是：
+
+| 方向 | 預期效益（5 筆） | 難度 | 依據 |
+|---|---|---|---|
+| **LayerNorm 融合**：每個 LN 在 NPU 上有 7 個 64,000 元素的 EW pass + 2 個 MEAN，約 0.5 M；每筆 16 個 LN。改成逐 row 一次讀入、一次寫出（中間結果保留 int8，量化 / rounding 順序與 TFLM 相同） | 約 −30 M（估計），可單獨達成 2 s | 高：一個 row 要串 5 段 EW 運算（各自的 table 與 requant），需要 DSP / LUT 空間 | §6.10 profile |
+| **Softmax 每 row 的固定成本**：板上 857 vs sim 366 cycles/row。讓 engine 在 CPU 算 reciprocal 時先跑下一個 row 的 stats，或把 `GetReciprocal` 做進硬體 | 約 −4 M | 中 | §6.10 |
+| **CPU timing margin**（`m_EX/reg_rs2` → `m_pc_queue` CE） | 讓 EW 4-bank（sim −10% EW 時間）之類的 NPU 修改能過 timing | 中 | §3.8 試過但放棄 |
+| GEMV（[CLS] 層 M = 1）：B 頻寬約 2.6 B/cycle，上限 4 | 約 −1.5 M | 中 | §6.10 |
+| 每層 LN 的 125 元素 scalar ADD（約 26 K）與 RSQRT（17–24 K）：依參數快取 LUT | 約 −1.5 M | 低 | §6.10 per-op |
 
 **2026/12/21 接手建議**：先看 [70 MHz 後的最佳化方向與驗證方法](optimization_roadmap.md)。以 §6.6 為比較基準，優先驗證 Attention 等價簡化，再依新版 profile 決定 LayerNorm 與 FFN2 的投入順序。
 
@@ -361,3 +474,4 @@ Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完�
 * `tflite-micro/.../micro/kernels/{add,sub,mul_common,squared_difference,reduce_common,softmax,elementwise,reshape}.cc`、`Platform/sw/tflm_patches/.../{transpose,batch_matmul}.cc`：hook 進 `fast_ops` / `cls_skip`（每個 kernel 開一個 `cls_skip::NodeScope`，完整清單見 README）。
 * `Platform/sw/app/tflm_runner.cc`：`AllocateTensors()` 之後呼叫一次 `cls_skip::Plan(model)`（不計時）。`tflite-micro/.../micro/micro_graph.cc` 已還原成 upstream（0 diff）。
 * `host_sim/`：開發用模擬器，不影響 `make prog` / `make run`。
+* Day 6（未 commit）：`NPU.v`（EW pipeline / 2-lane / decoupled reads、GEMM TN = 13、256-beat bursts）；`sources_1/imports/dcache_pro.v`（walk 順便 invalidate）、`Control.v`（D-cache-only fence）；`npu_cache.h`、`npu_{ew,sm,cp,gemm}.{h,cc}`、`fast_ops.{h,cc}`、`cls_skip.cc`、`op_profiler.cc`；`fast_recip.h`；`Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/{gather,tanh,elementwise,add_common,sub_common,squared_difference,softmax_common,mul_common,reduce_common,reshape,transpose}.cc`（`mul_common`、`reduce_common`、`reshape` 由 `tflite-micro/` 的現有版本複製後修改）（`elementwise.cc` 與 `squared_difference.cc` 的舊修改原本只在 `tflite-micro/`，patch 版包含舊修改再加上新的；`tflite-micro/` 下這次沒有任何改動）；`host_sim/rtl_tb/tb_npu.cpp`（TB_TN = 13、`run_cp_random` 修正）。

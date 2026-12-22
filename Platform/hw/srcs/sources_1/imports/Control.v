@@ -271,8 +271,14 @@ wire is_lsu_w = ((inst&`INST_LB_MASK) == `INST_LB)   ||
 
 wire is_npu_inst_w = ((inst&`INST_NPU_MASK) == `INST_NPU)             ;
 
+// fence.i with a non-zero imm[11:0] (a field the spec reserves for finer-grain
+// fences) is a D-cache-only fence: MEM still runs the clean_all walk
+// (mem_ctrl 0110 below), but there is no I-cache invalidate / refetch. The NPU
+// drivers use it (imm = 1) before every NPU operation; plain fence.i (imm = 0)
+// is unchanged.
+wire is_dfence_w     = ((inst&`INST_IFENCE_MASK) == `INST_IFENCE) && (inst[31:20] != 12'd0);
 wire fetch_invalid_w = ((inst&`INST_FENCE_MASK) == `INST_FENCE)   ||
-                       ((inst&`INST_IFENCE_MASK) == `INST_IFENCE) ||
+                       (((inst&`INST_IFENCE_MASK) == `INST_IFENCE) && !is_dfence_w) ||
                        ((inst&`INST_SFENCE_MASK) == `INST_SFENCE) ;
 
 wire is_npu_w = is_npu_inst_w;
