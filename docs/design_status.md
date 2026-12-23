@@ -1,8 +1,8 @@
-# BERT-Medium NPU — 設計與進度（2026-12-22，Day 6：EW pipeline / 2-lane、walk-invalidate、GEMM TN = 13、D-cache-only fence、table 不複製）
+# BERT-Medium NPU — 設計與開發紀錄
 
-> 給組員討論用。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
+> 本文件依開發順序（Day 1–6）記錄設計、量測與踩過的問題，較早的章節描述的是當時的版本。最終設計見 [README](../README.md)，最終結果見 §6.10。所有數字都附來源：**host** = `host_sim/` x86 功能模擬，**RTL sim** = Verilator testbench，**Vivado** = post-route report，**board** = Arty A7 實測。
 
-## 1. 今日成果一覽
+## 1. 成果一覽
 
 | 項目 | 狀態 | 證據 |
 |---|---|---|
@@ -41,7 +41,7 @@
 | BMM PV | 8 × (125×64×125) | 1 |
 
 * Host wall-clock 占比（**只能看相對排名**，x86 ≠ rv32im）：FC 86%、BMM 5%、SOFTMAX 3%、ADD 2%、MUL 1%、SUB/MEAN/SQDIFF 合計約 2%。
-* ⚠️ **Amdahl**：FC/BMM 加速後，Softmax / LayerNorm（MEAN、SQUARED_DIFFERENCE、RSQRT、MUL、SUB）/ ADD 會變成主要瓶頸。這些 op 在 rv32im 上實際花多少 cycle，**明天要在板上用 perf counter 量**。
+* ⚠️ **Amdahl**：FC/BMM 加速後，Softmax / LayerNorm（MEAN、SQUARED_DIFFERENCE、RSQRT、MUL、SUB）/ ADD 會變成主要瓶頸。這些 op 在 rv32im 上的實際 cycle 數見 §6。
 
 ## 3. NPU 架構（`Platform/hw/srcs/NPU.v`）
 
@@ -235,7 +235,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 
 * **NPU 部分估計**：每筆約 26.6 M（FC）+ 2.3 M（BMM），≈ **29 M cycles ≈ 0.45 s @ 65 MHz**。
   * 原本純 SW 約 52.6 B cycles，其中大部分是 FC。
-  * 另外還有 driver 的補齊複製和 cache walk，估計約 10 M+ cycles，待板上量測。
+  * 另外還有 driver 的補齊複製和 cache walk，估計約 10 M+ cycles；板上實測見 §6。
 * **Vivado post-route（65 MHz，`Platform/build/reports/`）**：timing **MET**，WNS = +0.360 ns、WHS = +0.012 ns。（Day 1 的數字；Day 3 見 §6.3。）
   * NPU：LUT 20,023、FF 7,537、RAMB36 72、DSP 7。乘法器幾乎都被合成成 LUT。
   * 全 SoC：LUT 48,602 / 63,400（76.7%），BRAM 91 / 135（67.4%）。
@@ -347,7 +347,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 | SUB / SQUARED_DIFFERENCE / RSQRT | 16.3 / 16.2 / 8.2 M | 6.4% | NPU EW / NPU EW / CPU |
 
   GEMM 各階段：cache walk 23.7 M、NPU run 178.1 M；SM 35,040 rows、0 個 CPU fallback；EW 860 次、0 reject。
-* ⚠️ **板子要每次 run 前重新 `make prog`**：今晚 4 次卡住（`!@#` 之後沒輸出，或 `Samples: 5` 之後沒輸出）都發生在「同一次 program 之後的第二次 run」；重新 `make prog`（不會重新合成）之後同一個 binary 就 5/5 PASS。Day 2 的 clean-clone binary（`eeba8b6`，還沒有新 engine）也遇過，所以不是新 engine 造成的；修掉 `.sbss` token 之後（§3.2）同一個 628 M binary 不重新 program 連跑第二次仍然卡在上傳後，所以原因也不是 token。助教的流程是 `make prog` → `make run`，每次都是剛 program 完。
+* ⚠️ **板子要每次 run 前重新 `make prog`**：Day 3 測試時 4 次卡住（`!@#` 之後沒輸出，或 `Samples: 5` 之後沒輸出）都發生在「同一次 program 之後的第二次 run」；重新 `make prog`（不會重新合成）之後同一個 binary 就 5/5 PASS。Day 2 的 clean-clone binary（`eeba8b6`，還沒有新 engine）也遇過，所以不是新 engine 造成的；修掉 `.sbss` token 之後（§3.2）同一個 628 M binary 不重新 program 連跑第二次仍然卡在上傳後，所以原因也不是 token。助教的流程是 `make prog` → `make run`，每次都是剛 program 完。
 
 ### 6.4 Day 4：GEMM posted writes（board，65 MHz）
 
@@ -435,7 +435,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
   * EW 在 NPU 上 27.0 M，跑 37.35 M 個元素，約 0.72 cycles/元素（full+full 約 0.81，col / row 模式 0.59–0.69）。RTL sim 在 rlat = 40 時約 0.58–0.64。
   * Softmax：板上約 857 cycles/row（125 元素，含 CPU 每 row 算 `GetReciprocal`）；RTL sim 是 366。
 
-## 7. 下一步優化（供分工討論）
+## 7. 後續可做的優化
 
 **2026/12/22 更新**：已達 139.59 M cycles（1.994 s），低於 2 s，但餘裕只有約 0.4 M。若要再往下壓，剩下的大項依序是：
 
@@ -447,9 +447,9 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 | GEMV（[CLS] 層 M = 1）：B 頻寬約 2.6 B/cycle，上限 4 | 約 −1.5 M | 中 | §6.10 |
 | 每層 LN 的 125 元素 scalar ADD（約 26 K）與 RSQRT（17–24 K）：依參數快取 LUT | 約 −1.5 M | 低 | §6.10 per-op |
 
-**2026/12/21 接手建議**：先看 [70 MHz 後的最佳化方向與驗證方法](optimization_roadmap.md)。以 §6.6 為比較基準，優先驗證 Attention 等價簡化，再依新版 profile 決定 LayerNorm 與 FFN2 的投入順序。
+Day 5 當時的規劃見 [70 MHz 後的最佳化方向與驗證方法](optimization_roadmap.md)，其中 Attention 等價簡化已在 Day 5 完成（§3.6、§6.7）。
 
-Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
+以下是 Day 4–5 時的清單，保留作為紀錄。Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完；Day 3 把 element-wise 與 softmax 移到硬體（§3.1、§6.3），GEMM 改成直接吃任意對齊的運算元（§3.2）。剩下的方向（依 §6.3 的 profile 排序）：
 
 | 方向 | 預期效益 | 難度 | 依據 |
 |---|---|---|---|
@@ -462,7 +462,7 @@ Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完�
 | 時脈 75 MHz | 約 −0.5 s | **高**：WNS −0.887 ns；剩 WB forwarding → branch → RAS flush，以及 dcache hit → `admit_stall`，要再加 CPU pipeline 級數 | §3.5 |
 | LN 鏈融合，逐 row 執行 | 只省記憶體流量 | 中高 | 助教允許 kernel fusion |
 
-## 8. 修改的檔案（README 要給助教看）
+## 8. 修改的檔案
 
 * `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`），並加上 strided copy engine `NPU_CP`（funct3 = 6）；Day 5 `NPU_CP` 加 RUN_SUM（funct7 = 6，MEAN 的 row sum）。
 * CPU（Day 5，timing）：`Platform/hw/srcs/sources_1/imports/CPU.v`（本地 reset）、`MEM.v`（dcache 位址選擇改由 register `own_q` 決定）、`Backend_top.v`（`jalr` 預測目標不經 adder）；`Platform/sw/app/platform_config.h`：`PLATFORM_CLOCK_HZ` = 70 MHz。

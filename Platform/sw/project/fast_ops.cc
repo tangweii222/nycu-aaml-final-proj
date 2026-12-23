@@ -1,3 +1,4 @@
+#if TFLM_MODEL_ENABLED  // needs the TFLM sources, prepared only when a model is embedded
 // See fast_ops.h. All arithmetic below is copied from, or calls, the TFLM
 // reference implementation so that results are bit-identical.
 // Drop gemmlowp's assert() range checks in this translation unit only (they
@@ -2174,3 +2175,5 @@ bool TransposeInt8Slice0(const tflite::TransposeParams& params, const RuntimeSha
 }
 
 }  // namespace fast_ops
+
+#endif  // TFLM_MODEL_ENABLED

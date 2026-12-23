@@ -1,3 +1,4 @@
+#if TFLM_MODEL_ENABLED  // needs the TFLM sources, prepared only when a model is embedded
 // See cls_skip.h.
 #include "cls_skip.h"
 
@@ -733,3 +734,5 @@ bool IsSkipped(int op_index) {
 }
 
 }  // namespace cls_skip
+
+#endif  // TFLM_MODEL_ENABLED

@@ -1,7 +1,37 @@
 # Final Project: BERT-Medium Accelerator
 
+An NPU and matching TFLM kernels that run an int8 BERT-Medium text classifier (sequence length 125) on a RISC-V SoC, on the Arty A7-100T FPGA board. The five public test inputs take 1.994 s in total at 70 MHz and all pass the golden check; the unmodified software-only template takes 4,048.8 s at 65 MHz. Built on the AAML 2026 (NYCU) final project template.
+
+## Build and Run
+
+Needs Vivado, a `riscv64-unknown-elf` toolchain, Python 3, Perl and an Arty A7-100T.
+
+1. Select the model: create `Platform/sw/project.mk` (ignored by git, see `Platform/sw/project.mk.example`) with
+
+   ```make
+   MODEL_DIR := models
+   MODEL_FILE := bert_medium_int8.tflite
+   MODEL_PROFILE := bert_stream_fe
+   TENSOR_ARENA_SIZE := 8000000
+   TARGET_PREFIX := riscv64-unknown-elf
+   USE_SOFTWARE_CFU := 0
+   ```
+
+2. Build the bitstream and program the board, then build the firmware, upload it and open the console:
+
+   ```bash
+   cd Platform
+   make prog
+   make run
+   ```
+
+3. Type `t` in the console menu to run the five test inputs.
+
+Run `make prog` before **every** `make run`. A second `make run` on an already used board can stop right after the upload; programming again (no new synthesis) fixes it. Both targets stop any running `vivado` / `hw_server` process.
+
+**Without a board:** `cd host_sim && make -j8 && ./build/bert_host` runs the same kernels on an x86 host with a C model of the NPU, and `make run` in `host_sim/rtl_tb` tests `NPU.v` with Verilator.
+
 ## Additional Comment
-Please specify any additional comment you want the TAs to know when grading your project.
 
 **Design summary** (details: `docs/design_status.md`)
 

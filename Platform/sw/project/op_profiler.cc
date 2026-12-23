@@ -1,3 +1,4 @@
+#if TFLM_MODEL_ENABLED  // needs the TFLM sources, prepared only when a model is embedded
 #include "op_profiler.h"
 
 #include <stdio.h>
@@ -84,3 +85,5 @@ void OpProfiler::Print() const {
          (unsigned)g_npu_cp_stats.runs, (unsigned)g_npu_cp_stats.sum_runs,
          (unsigned)g_npu_cp_stats.rejects, (unsigned)g_npu_cp_stats.kbytes);
 }
+
+#endif  // TFLM_MODEL_ENABLED
