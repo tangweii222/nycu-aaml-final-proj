@@ -24,9 +24,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/reduce.h"
 #include "tensorflow/lite/micro/micro_log.h"
-#include "fast_ops.h"  // AAML: fast int8 element-wise kernels
 #include "tensorflow/lite/micro/micro_utils.h"
-#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 
@@ -186,30 +184,8 @@ template <typename integer_type>
 TfLiteStatus EvalIntegerMean(TfLiteContext* context, TfLiteNode* node,
                              int num_axis, OpDataReduce* op_data,
                              int* temp_index, int* resolved_axis) {
-  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   int32_t* temp_sum = static_cast<int32_t*>(
       context->GetScratchBuffer(context, op_data->temp_buffer_idx));
-
-  // AAML: fast innermost-axis int8 mean (bit-exact with both paths below).
-  if (sizeof(integer_type) == 1) {
-    const TfLiteEvalTensor* input =
-        tflite::micro::GetEvalInput(context, node, 0);
-    const TfLiteEvalTensor* axis = tflite::micro::GetEvalInput(context, node, 1);
-    TfLiteEvalTensor* output = tflite::micro::GetEvalOutput(context, node, 0);
-    const bool quantized = !(op_data->input_zp == op_data->output_zp &&
-                             op_data->input_scale == op_data->output_scale);
-    if (fast_ops::MeanInt8(
-            reinterpret_cast<const int8_t*>(
-                tflite::micro::GetTensorData<integer_type>(input)),
-            input->dims->data, input->dims->size,
-            tflite::micro::GetTensorData<int>(axis), op_data->num_axis,
-            reinterpret_cast<int8_t*>(
-                tflite::micro::GetTensorData<integer_type>(output)),
-            quantized, op_data->input_zp, op_data->input_scale,
-            op_data->output_zp, op_data->output_scale)) {
-      return kTfLiteOk;
-    }
-  }
 
   if (op_data->input_zp == op_data->output_zp &&
       op_data->input_scale == op_data->output_scale) {

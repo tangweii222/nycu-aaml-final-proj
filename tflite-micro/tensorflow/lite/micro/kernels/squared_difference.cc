@@ -20,8 +20,6 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_context.h"
 #include "tensorflow/lite/micro/micro_log.h"
-#include "fast_ops.h"  // AAML: fast int8 element-wise kernels
-#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 namespace {
@@ -168,19 +166,7 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
                                     const TfLiteEvalTensor* input1,
                                     const TfLiteEvalTensor* input2,
                                     TfLiteEvalTensor* output) {
-  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   const auto* op_data = static_cast<const OpData*>(node->user_data);
-  if (sizeof(T) == 1 &&
-      fast_ops::SquaredDifferenceInt8(
-          op_data->arithmetic_params, tflite::micro::GetTensorShape(input1),
-          tflite::micro::GetTensorData<int8_t>(input1),
-          tflite::micro::GetTensorShape(input2),
-          tflite::micro::GetTensorData<int8_t>(input2),
-          tflite::micro::GetTensorShape(output),
-          tflite::micro::GetTensorData<int8_t>(output))) {
-    // AAML: fast path handled it (bit-exact with the reference below).
-    return;
-  }
   if (data->requires_broadcast) {
     reference_integer_ops::BroadcastBinaryFunction4DSlow(
         op_data->arithmetic_params, tflite::micro::GetTensorShape(input1),

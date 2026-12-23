@@ -28,8 +28,6 @@ limitations under the License.
 #include "tensorflow/lite/kernels/op_macros.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
-#include "fast_ops.h"  // AAML: fast int8 element-wise kernels
-#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
 
 namespace tflite {
 
@@ -70,7 +68,6 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
                               const TfLiteEvalTensor* input1,
                               const TfLiteEvalTensor* input2,
                               TfLiteEvalTensor* output) {
-  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
   tflite::ArithmeticParams op_params;
   op_params.left_shift = data->left_shift;
   op_params.input1_offset = data->input1_offset;
@@ -90,16 +87,7 @@ TfLiteStatus EvalSubQuantized(TfLiteContext* context, TfLiteNode* node,
 
   switch (output->type) {
     case kTfLiteInt8: {
-      if (need_broadcast &&
-          fast_ops::SubInt8(
-              op_params, tflite::micro::GetTensorShape(input1),
-              tflite::micro::GetTensorData<int8_t>(input1),
-              tflite::micro::GetTensorShape(input2),
-              tflite::micro::GetTensorData<int8_t>(input2),
-              tflite::micro::GetTensorShape(output),
-              tflite::micro::GetTensorData<int8_t>(output))) {
-        // AAML: fast path handled it (bit-exact with the reference below).
-      } else if (need_broadcast) {
+      if (need_broadcast) {
         tflite::reference_ops::BroadcastQuantSubSlow(
             op_params, tflite::micro::GetTensorShape(input1),
             tflite::micro::GetTensorData<int8_t>(input1),

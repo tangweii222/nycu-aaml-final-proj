@@ -143,7 +143,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 * **RTL sim**：125×512 的 RUN_SUM 16.1 K cycles（3.98 B/cycle，0% stall）；200 個隨機 RUN_SUM（最多 1,200 rows，每次之後接一個一般 copy 確認模式有切回）× 5 組 seed / latency（含 `NPU_MAXR/MAXW = 2`），全部 PASS、0 protocol error。
 * **成本**：SoC LUT 37,317（58.9%）；WNS +0.023 ns、WHS +0.006 ns @70 MHz。
 
-### 3.8 Day 6：EW / GEMM 吞吐量、cache 維護與 table 搬移（2026-12-22，未 commit）
+### 3.8 Day 6：EW / GEMM 吞吐量、cache 維護與 table 搬移（2026-12-22，`6830ebc`）
 
 依量測到的瓶頸逐項處理。每一項都先跑 host（bit-exact）和 RTL sim，再上板。
 
@@ -190,7 +190,7 @@ Day 3 前半段的 profile 裡，BMM 的 172 M cycles 中有 87 M 是 driver 的
 
 **RTL sim**：TN = 13 + EW 2-lane / decoupled reads，seed 1–4 各 2,205 個案例，加上 rlat = 40 / 60、`NPU_MAXR = NPU_MAXW = 2` 各 1,705 個，全部 PASS、0 protocol error。另外修了 testbench `run_cp_random` 的一個 bug：抽到的 buffer 超出 8 MB 記憶體模型時會 segfault，現在改成重抽。stall 用的 `rnd()` 也會影響後續 case 的抽樣，所以 RTL timing 改變時才會觸發。
 
-### 3.9 Day 6 晚：CPU 端固定成本（2026-12-22，未 commit，只改軟體）
+### 3.9 Day 6 晚：CPU 端固定成本（2026-12-22，`6830ebc`，只改軟體）
 
 板上 profile 顯示，剩下的時間很多不在 NPU，而在 CPU 端每個 op、每個 row 的固定成本。這顆 CPU 有兩個特性：每次 NPU walk 之後 D-cache 是空的（每條 32 B line miss 約 55 cycles），以及 SRT 除法器很慢（每次約 34 cycles）。以下每一項都在 host 上與 TFLM reference 逐 byte 比對，或做窮舉驗證。
 
@@ -466,12 +466,13 @@ Day 1 列的大項（Softmax、LN 鏈、[CLS] 跳過）在 Day 2 用 CPU 做完�
 
 * `Platform/hw/srcs/NPU.v`：GEMM engine，**必改**。Day 3 加上 `NPU_EW`、`NPU_SM` 兩個 module、AXI mux 與 `M_AXI_WSTRB`（port 本來就在，原本固定 `4'b1111`），PE 乘法器改 DSP，GEMM 的 reader / writer 改成任意對齊；Day 4 writer 改成 posted writes（`b_pend`），並加上 strided copy engine `NPU_CP`（funct3 = 6）；Day 5 `NPU_CP` 加 RUN_SUM（funct7 = 6，MEAN 的 row sum）。
 * CPU（Day 5，timing）：`Platform/hw/srcs/sources_1/imports/CPU.v`（本地 reset）、`MEM.v`（dcache 位址選擇改由 register `own_q` 決定）、`Backend_top.v`（`jalr` 預測目標不經 adder）；`Platform/sw/app/platform_config.h`：`PLATFORM_CLOCK_HZ` = 70 MHz。
-* `tflite-micro/.../reference/fully_connected.h`：新增 `FullyConnectedInt8Npu`，**必改**。
-* `tflite-micro/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。
-* `tflite-micro/.../micro/kernels/fully_connected.cc`：int8 路由到 NPU 版本。屬於「與模型相關的 TFLM op 檔」；原 reference 版本在 `integer_ops/` 下，不在必改清單內，所以需要這行路由。
+* （2026/12/23）所有 TFLM 修改都集中在 `Platform/sw/tflm_patches/`，保留 `tensorflow/` 起的相對路徑；`tflite-micro/` 與助教 template（`5ace82f`）0 diff。搬移前後以同一 build 路徑編出的 `main.bin` 逐 byte 相同。
+* `tflm_patches/.../reference/fully_connected.h`：新增 `FullyConnectedInt8Npu`，**必改**。
+* `tflm_patches/.../reference/batch_matmul.h`：int8 走 NPU，**必改**。
+* `tflm_patches/.../micro/kernels/fully_connected.cc`：int8 路由到 NPU 版本。屬於「與模型相關的 TFLM op 檔」；原 reference 版本在 `integer_ops/` 下，不在必改清單內，所以需要這行路由。
 * `Platform/sw/project/npu_gemm.{h,cc}`、`npu_ew.{h,cc}`、`npu_sm.{h,cc}`、`npu_cp.{h,cc}`：四個 engine 的 driver。
 * `Platform/sw/project/fast_ops.{h,cc}`、`cls_skip.{h,cc}`：CPU 快速路徑（會優先呼叫 EW / SM engine）和 [CLS] 跳過。
-* `tflite-micro/.../micro/kernels/{add,sub,mul_common,squared_difference,reduce_common,softmax,elementwise,reshape}.cc`、`Platform/sw/tflm_patches/.../{transpose,batch_matmul}.cc`：hook 進 `fast_ops` / `cls_skip`（每個 kernel 開一個 `cls_skip::NodeScope`，完整清單見 README）。
+* `tflm_patches/.../micro/kernels/{add,sub,mul_common,squared_difference,reduce_common,softmax,elementwise,reshape,transpose,batch_matmul}.cc`：hook 進 `fast_ops` / `cls_skip`（每個 kernel 開一個 `cls_skip::NodeScope`，完整清單見 README）。
 * `Platform/sw/app/tflm_runner.cc`：`AllocateTensors()` 之後呼叫一次 `cls_skip::Plan(model)`（不計時）。`tflite-micro/.../micro/micro_graph.cc` 已還原成 upstream（0 diff）。
 * `host_sim/`：開發用模擬器，不影響 `make prog` / `make run`。
-* Day 6（未 commit）：`NPU.v`（EW pipeline / 2-lane / decoupled reads、GEMM TN = 13、256-beat bursts）；`sources_1/imports/dcache_pro.v`（walk 順便 invalidate）、`Control.v`（D-cache-only fence）；`npu_cache.h`、`npu_{ew,sm,cp,gemm}.{h,cc}`、`fast_ops.{h,cc}`、`cls_skip.cc`、`op_profiler.cc`；`fast_recip.h`；`Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/{gather,tanh,elementwise,add_common,sub_common,squared_difference,softmax_common,mul_common,reduce_common,reshape,transpose}.cc`（`mul_common`、`reduce_common`、`reshape` 由 `tflite-micro/` 的現有版本複製後修改）（`elementwise.cc` 與 `squared_difference.cc` 的舊修改原本只在 `tflite-micro/`，patch 版包含舊修改再加上新的；`tflite-micro/` 下這次沒有任何改動）；`host_sim/rtl_tb/tb_npu.cpp`（TB_TN = 13、`run_cp_random` 修正）。
+* Day 6（`6830ebc`）：`NPU.v`（EW pipeline / 2-lane / decoupled reads、GEMM TN = 13、256-beat bursts）；`sources_1/imports/dcache_pro.v`（walk 順便 invalidate）、`Control.v`（D-cache-only fence）；`npu_cache.h`、`npu_{ew,sm,cp,gemm}.{h,cc}`、`fast_ops.{h,cc}`、`cls_skip.cc`、`op_profiler.cc`；`fast_recip.h`；`Platform/sw/tflm_patches/tensorflow/lite/micro/kernels/{gather,tanh,elementwise,add_common,sub_common,squared_difference,softmax_common,mul_common,reduce_common,reshape,transpose}.cc`（`mul_common`、`reduce_common`、`reshape` 由 `tflite-micro/` 的現有版本複製後修改）（`elementwise.cc` 與 `squared_difference.cc` 的舊修改原本只在 `tflite-micro/`，patch 版包含舊修改再加上新的；`tflite-micro/` 下這次沒有任何改動）；`host_sim/rtl_tb/tb_npu.cpp`（TB_TN = 13、`run_cp_random` 修正）。

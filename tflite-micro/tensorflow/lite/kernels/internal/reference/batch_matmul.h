@@ -22,8 +22,6 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/compatibility.h"
 #include "tensorflow/lite/kernels/internal/portable_tensor_utils.h"
 #include "tensorflow/lite/kernels/internal/types.h"
-#include "cls_skip.h"
-#include "npu_gemm.h"  // Platform/sw/project: NPU GEMM driver
 
 namespace tflite {
 namespace reference_ops {
@@ -248,26 +246,6 @@ inline void BatchMatMul(const FullyConnectedParams& params,
         T* out_ptr = output_data +
                      ((b0 * batch_dim1 * batch_dim2) + b1 * batch_dim2 + b2) *
                          lhs_rows * rhs_cols;
-
-        // [Final Project] int8 path on the NPU:
-        //   out[j][i] = requant(sum_k (rhs[j][k] + input_offset) *
-        //                             (lhs[i][k] + filter_offset))
-        // i.e. A = rhs (rows j, offset input_offset), B = lhs (rows i,
-        // offset filter_offset), C row stride = lhs_rows.
-        if (sizeof(T) == 1 &&
-            npu_gemm_int8(reinterpret_cast<const int8_t*>(rhs_ptr2),
-                          accum_depth, input_offset,
-                          reinterpret_cast<const int8_t*>(lhs_ptr2),
-                          accum_depth, filter_offset, /*b_is_const=*/false,
-                          /*bias=*/nullptr,
-                          reinterpret_cast<int8_t*>(out_ptr), lhs_rows,
-                          // Last layer: only query row 0 is consumed.
-                          cls_skip::Row0Only() ? 1 : rhs_cols, lhs_rows,
-                          accum_depth, output_multiplier,
-                          output_shift, output_offset, output_activation_min,
-                          output_activation_max)) {
-          continue;
-        }
 
         for (int j = 0; j < rhs_cols; ++j) {
           for (int i = 0; i < lhs_rows; ++i) {

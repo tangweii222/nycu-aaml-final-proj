@@ -21,8 +21,6 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/kernels/op_macros.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
-#include "cls_skip.h"  // AAML: constant-scale attention skip
-#include "fast_ops.h"  // AAML: word-wise copy
 #include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/micro/micro_utils.h"
 
@@ -90,9 +88,6 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
-  // AAML: Q / K reshape of a constant-scale attention block (cls_skip.h).
-  cls_skip::NodeScope cls_scope(node->outputs->data[0]);
-  if (cls_skip::SkipNode()) return kTfLiteOk;
   const TfLiteEvalTensor* input =
       tflite::micro::GetEvalInput(context, node, kInputTensor);
   TfLiteEvalTensor* output =
@@ -107,7 +102,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   // Do nothing for in-place reshape.
   if (input->data.raw != output->data.raw) {
     // Otherwise perform reshape with copy.
-    fast_ops::CopyBytes(output->data.raw, input->data.raw, input_bytes);  // AAML
+    memcpy(output->data.raw, input->data.raw, input_bytes);
   }
   return kTfLiteOk;
 }

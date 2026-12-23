@@ -22,9 +22,6 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/cppmath.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/types.h"
-#include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
-#include "cls_skip.h"
-#include "npu_gemm.h"  // Platform/sw/project: NPU GEMM driver
 
 namespace tflite {
 namespace reference_ops {
@@ -318,45 +315,6 @@ inline void ShuffledFullyConnected(
     TFLITE_DCHECK(false);
     return;
   }
-}
-
-// [Final Project] int8 x int8 -> int8 per-tensor FullyConnected on the NPU.
-// output[b][n] = requant(sum_k (in[b][k] + input_offset) *
-//                              (filter[n][k] + weights_offset) + bias[n])
-// Shapes the NPU driver cannot handle fall back to the TFLM reference loop.
-inline void FullyConnectedInt8Npu(
-    const FullyConnectedParams& params, const RuntimeShape& input_shape,
-    const int8_t* input_data, const RuntimeShape& filter_shape,
-    const int8_t* filter_data, const RuntimeShape& bias_shape,
-    const int32_t* bias_data, const RuntimeShape& output_shape,
-    int8_t* output_data) {
-  const int output_dim_count = output_shape.DimensionsCount();
-  const int filter_dim_count = filter_shape.DimensionsCount();
-  const int batches = FlatSizeSkipDim(output_shape, output_dim_count - 1);
-  const int output_depth = output_shape.Dims(output_dim_count - 1);
-  const int accum_depth = filter_shape.Dims(filter_dim_count - 1);
-  // Last encoder layer: only row 0 ([CLS]) is consumed (see cls_skip.h).
-  const bool row0_only = cls_skip::Row0Only();
-  const int rows = row0_only ? 1 : batches;
-  // A single-row GEMV goes to the NPU when it is large enough to beat the
-  // setup + cache maintenance (board: the 512x512 pooler GEMV took ~3.9 M
-  // cycles on the CPU vs ~0.13 M on the NPU); the 512x2 classifier stays on
-  // the CPU.
-  const bool big_gemv =
-      static_cast<int64_t>(accum_depth) * output_depth >= 65536;
-  if ((rows > 1 || row0_only || big_gemv) &&
-      npu_gemm_int8(input_data, accum_depth, params.input_offset, filter_data,
-                    accum_depth, params.weights_offset, /*b_is_const=*/true,
-                    bias_data, output_data, output_depth, rows,
-                    output_depth, accum_depth, params.output_multiplier,
-                    params.output_shift, params.output_offset,
-                    params.quantized_activation_min,
-                    params.quantized_activation_max)) {
-    return;
-  }
-  reference_integer_ops::FullyConnected(params, input_shape, input_data,
-                                        filter_shape, filter_data, bias_shape,
-                                        bias_data, output_shape, output_data);
 }
 
 }  // namespace reference_ops

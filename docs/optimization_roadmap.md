@@ -9,8 +9,8 @@
 | `a83c7ab`，65 MHz，含 posted writes、strided copy | 509,354,467 | 7.836 s | +0.175 / +0.014 ns | 5/5 |
 | `7d49b25`，70 MHz，含 CPU 與 NPU timing 修正 | 512,170,529 | 7.317 s | +0.019 / +0.016 ns | 5/5 |
 | `893abe0`，Attention 等價簡化 + MEAN RUN_SUM | 393,441,466 | 5.621 s | +0.023 / +0.006 ns | 5/5 |
-| Day 6（2026/12/22，未 commit），EW 2-lane、GEMM TN = 13、D-cache-only fence、table 不複製、table 改在 Prepare 建 | 153,452,947 | 2.192 s | +0.022 / +0.017 ns | 5/5 |
-| Day 6 晚（未 commit），CPU 端固定成本：MEAN 門檻表、Prepare 建 LUT、reciprocal、RESHAPE 不複製、常數層 head merge 只搬第 0 列 | **139,589,295** | **1.994 s** | +0.022 / +0.017 ns | 5/5 |
+| Day 6（2026/12/22，`6830ebc` 的中間版本），EW 2-lane、GEMM TN = 13、D-cache-only fence、table 不複製、table 改在 Prepare 建 | 153,452,947 | 2.192 s | +0.022 / +0.017 ns | 5/5 |
+| Day 6 晚（`6830ebc`），CPU 端固定成本：MEAN 門檻表、Prepare 建 LUT、reciprocal、RESHAPE 不複製、常數層 head merge 只搬第 0 列 | **139,589,295** | **1.994 s** | +0.022 / +0.017 ns | 5/5 |
 
 > **2026/12/22**：Day 6 的做法與逐步數據見 [design_status.md §3.8、§6.10](design_status.md)。目標 2 s（≤ 140.0 M cycles）已達成（1.994 s，見 design_status §3.9）。GEMM 已達峰值的 94%，下一個大項是 LayerNorm 融合（估計約 −30 M），見 design_status §7。本文以下的 Attention、MEAN、TN 段落是 Day 5 以前寫的；其中 Attention 簡化與 MEAN 已完成，PE 陣列已從 4 × 8 加大到 4 × 13。
 

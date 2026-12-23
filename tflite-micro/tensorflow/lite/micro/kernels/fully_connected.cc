@@ -21,8 +21,6 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/reference/integer_ops/fully_connected.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
-#include "cls_skip.h"  // AAML: last-layer [CLS]-row skipping
-#include "fast_ops.h"  // AAML: row broadcast
 
 namespace tflite {
 namespace {
@@ -79,9 +77,6 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
-  cls_skip::NodeScope cls_scope(node->outputs->data[0]);  // AAML: [CLS] skip
-  // AAML: Q / K projection of a constant-scale attention block (cls_skip.h).
-  if (cls_skip::SkipNode()) return kTfLiteOk;
   TFLITE_DCHECK(node->builtin_data != nullptr);
   const auto* params =
       static_cast<const TfLiteFullyConnectedParams*>(node->builtin_data);
@@ -119,9 +114,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     case kTfLiteInt8: {
       switch (filter->type) {
         case kTfLiteInt8: {
-          // [Final Project] route int8 FC to the NPU path in
-          // kernels/internal/reference/fully_connected.h
-          tflite::reference_ops::FullyConnectedInt8Npu(
+          tflite::reference_integer_ops::FullyConnected(
               FullyConnectedParamsQuantized(data),
               tflite::micro::GetTensorShape(input),
               tflite::micro::GetTensorData<int8_t>(input),
@@ -131,19 +124,6 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
               tflite::micro::GetOptionalTensorData<int32_t>(bias),
               tflite::micro::GetTensorShape(output),
               tflite::micro::GetTensorData<int8_t>(output));
-          if (cls_skip::BroadcastRow0()) {
-            // AAML: every input row is identical (cls_skip.h), so only row 0
-            // was computed; copy it to the other rows, doubling each time.
-            const RuntimeShape os = tflite::micro::GetTensorShape(output);
-            const uint32_t row = os.Dims(os.DimensionsCount() - 1);
-            const uint32_t total = os.FlatSize();
-            int8_t* o = tflite::micro::GetTensorData<int8_t>(output);
-            for (uint32_t done = row; done < total;) {
-              const uint32_t n = (total - done < done) ? total - done : done;
-              fast_ops::CopyBytes(o + done, o, n);
-              done += n;
-            }
-          }
           break;
         }
         case kTfLiteInt4: {
